@@ -1,7 +1,7 @@
 /// bloody_feather: convert CSV/TSV into an Apache Arrow IPC file (Feather v2).
 Package {
     name: "bloody_feather"
-    version: "0.6.0"
+    version: "0.7.0"
     src: "src"
     entry: "bloody_feather.main"
     caps: [.Fs, .Env, .Stdio, .Scheduler]

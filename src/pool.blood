@@ -1,0 +1,458 @@
+namespace bloody_feather
+
+/// Result of converting one chunk, stored out of order in the ring until the writer reaches it.
+enum ChunkOutcome {
+    Ok { payload: ChunkPayload }
+    Fail { f: ChunkFail }
+}
+
+/// Lock-free reorder ring shared by the persistent workers and the writer (main thread).
+///
+/// Slot `i % cap` holds the outcome of chunk `i`; the writer only consumes chunks strictly in
+/// order and never allows more than `cap` chunks in flight, so distinct in-flight indices always
+/// map to distinct slots.
+///
+/// Synchronization uses atomics only (no blocking mutex/channel runtime):
+/// - `published` counts dispatched chunks (Release store, Acquire load).
+/// - `claimed` hands out the next chunk index to any free worker (AcqRel fetch_add).
+/// - `jstart`/`jend` carry the job's byte range per slot.
+/// - `state[slot]` is 0 empty, 1 ready, 2 publish failed; `handle[slot]` holds a `std.hot`
+///   shared-box handle to the non-Copy [[ChunkOutcome]].
+struct PoolCtrl {
+    priv published: std.sync.Atomic<u64>
+    priv claimed: std.sync.Atomic<u64>
+    priv done: std.sync.Atomic<u64>
+    priv state: Vec<std.sync.Atomic<u64>>,
+    priv handle: Vec<std.sync.Atomic<u64>>,
+    priv jstart: Vec<std.sync.Atomic<u64>>,
+    priv jend: Vec<std.sync.Atomic<u64>>,
+}
+
+/// Persistent worker state: read-only inputs plus a share of the ring. Builders are created
+/// inside the worker and reused for every chunk it converts.
+struct PoolWorkerArg {
+    priv path: str
+    priv kinds: Vec<ColType>
+    priv markers: Vec<str>
+    priv dicts: Vec<DictTable>
+    priv cfg: ChunkCfg
+    priv init_chunk_len: u64
+    priv ctrl: std.sync.Shared<PoolCtrl>
+}
+
+/// How a pool worker reads its chunks: a read-only descriptor positioned with `pread`, so the
+/// worker never maps (or faults) the whole input file. Each chunk is copied into one reusable
+/// buffer just before conversion; only the main thread keeps the whole-file mapping.
+enum ChunkSource {
+    Fd(std.os.Fd)
+    Failed { kind: std.sys.IoKind }
+}
+
+/// Worker entry point. Opens the input file read-only and consumes jobs until the writer sets
+/// `done`. An open failure is reported as an I/O chunk failure for each claimed job so the
+/// writer gets one outcome per dispatched chunk.
+fn pool_worker(move a: PoolWorkerArg) -> () needs { std.sys.Fs, std.sys.SleepSys } {
+    let or: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.open(a.path, .Read)?)
+    } catch { e => .Err(e) }
+    match or {
+        .Ok(fd) => {
+            let src: ChunkSource = ChunkSource.Fd(fd)
+            pool_worker_consume(move a, move src)
+        }
+        .Err(e) => {
+            let src: ChunkSource = ChunkSource.Failed { kind: e.kind }
+            pool_worker_consume(move a, move src)
+        }
+    }
+}
+
+/// Fill `buf` (cleared first) with exactly `len` bytes at absolute offset `at`, appending
+/// whatever `pread` returned in each round until the range is complete or the file ends.
+priv fn read_chunk_at(fd: std.os.Fd, at: u64, len: u64, mut buf: std.bytes.Bytes) -> Result<u64, std.sys.IoError> needs { std.sys.Fs } {
+    buf.clear()
+    let got: u64 = 0u64
+    let done: bool = false
+    while !done && got < len {
+        let want: u64 = len - got
+        let r: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Fs.read_at(fd, at + got, want, mut buf)?) } catch { e => .Err(e) }
+        match r {
+            .Ok(n) => {
+                got += n
+                if n == 0u64 { done = true }
+            }
+            .Err(e) => return .Err(e),
+        }
+    }
+    .Ok(got)
+}
+
+/// One attempt at moving a chunk outcome into a `std.hot` shared box.
+priv fn box_once(move o: ChunkOutcome) -> Result<u64, ChunkOutcome> {
+    match std.hot.try_box_new_shared<ChunkOutcome>(move o) {
+        .Ok(h) => .Ok(h),
+        .Err(back) => .Err(move back),
+    }
+}
+
+/// Box a chunk outcome for the main thread, retrying briefly while the global box table is
+/// full. Returns the handle, or `.None` when boxing still failed.
+priv fn box_retry(move o: ChunkOutcome, tries: u64) -> Option<u64> needs { std.sys.SleepSys } {
+    let r: Result<u64, ChunkOutcome> = box_once(move o)
+    match r {
+        .Ok(h) => .Some(h),
+        .Err(back) => {
+            if tries == 0u64 {
+                .None
+            } else {
+                let _ = std.sys.SleepSys.usleep(20i32)
+                box_retry(move back, tries - 1u64)
+            }
+        }
+    }
+}
+
+/// The worker's job loop: claim the next chunk index, wait for it to be published, convert the
+/// chunk, then publish the boxed outcome into the ring slot and repeat.
+priv fn pool_worker_consume(move a: PoolWorkerArg, move src_in: ChunkSource) -> () needs { std.sys.Fs, std.sys.SleepSys } {
+    let src: ChunkSource = move src_in
+    let builders: Vec<ColBuild> = reusable_builders(a.kinds.view_of(), a.cfg.row_group_size, a.init_chunk_len, a.dicts.view_of())
+    let cap: u64 = a.ctrl.with { c => c.state.len() }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65_536u64)
+    let failed: bool = false
+    let go: bool = true
+    while go {
+        let j: u64 = a.ctrl.with { c => c.claimed.fetch_add(1u64, .AcqRel) }
+        // Wait until main has published job j, or has stopped (done != 0).
+        let ready: bool = false
+        let stop: bool = false
+        let spin: u64 = 0u64
+        while !ready && !stop {
+            let pub_v: u64 = a.ctrl.with { c => c.published.load(.Acquire) }
+            if pub_v > j {
+                ready = true
+            } else {
+                let dn: u64 = a.ctrl.with { c => c.done.load(.Acquire) }
+                if dn != 0u64 {
+                    stop = true
+                } else if spin < 64u64 {
+                    spin += 1u64
+                } else {
+                    let _ = std.sys.SleepSys.usleep(20i32)
+                    spin = 0u64
+                }
+            }
+        }
+        if stop {
+            go = false
+        } else {
+            let slot: u64 = j % cap
+            let start: u64 = a.ctrl.with { c => c.jstart[slot].load(.Relaxed) }
+            let end: u64 = a.ctrl.with { c => c.jend[slot].load(.Relaxed) }
+            let outcome: ChunkOutcome = if failed {
+                // A job after an earlier failure in this worker: the writer stops at the first
+                // failing index in input order, so this placeholder is never surfaced.
+                ChunkOutcome.Fail { f: ChunkFail.Io { kind: .Invalid } }
+            } else if src is ChunkSource.Failed { kind } {
+                ChunkOutcome.Fail { f: ChunkFail.Io { kind } }
+            } else if src is ChunkSource.Fd(fd) {
+                let len: u64 = end - start
+                let rr: Result<u64, std.sys.IoError> = read_chunk_at(fd, start, len, mut buf)
+                match rr {
+                    .Ok(got) => {
+                        if got != len {
+                            failed = true
+                            ChunkOutcome.Fail { f: ChunkFail.Io { kind: .UnexpectedEof } }
+                        } else {
+                            match convert_chunk_reuse(mut builders, buf.view_of(), a.markers.view_of(), a.cfg) {
+                                .Ok(p) => ChunkOutcome.Ok { payload: p },
+                                .Err(f) => {
+                                    failed = true
+                                    ChunkOutcome.Fail { f }
+                                }
+                            }
+                        }
+                    }
+                    .Err(e) => {
+                        failed = true
+                        ChunkOutcome.Fail { f: ChunkFail.Io { kind: e.kind } }
+                    }
+                }
+            } else {
+                ChunkOutcome.Fail { f: ChunkFail.Io { kind: .Invalid } }
+            }
+            // Box the outcome for the main thread. A full box table is retried a few times;
+            // if it still fails the slot is marked `2` so the writer reports an error.
+            let boxed: Option<u64> = box_retry(move outcome, 64u64)
+            let h: u64 = 0u64
+            let st: u64 = 2u64
+            match boxed {
+                .Some(hh) => { h = hh; st = 1u64 }
+                .None => {}
+            }
+            a.ctrl.with { c => {
+                c.handle[slot].store(h, .Relaxed)
+                c.state[slot].store(st, .Release)
+            } }
+        }
+    }
+    match move src {
+        .Fd(fd) => { std.sys.Fs.close_quiet(move fd) }
+        .Failed { .. } => {}
+    }
+    std.sync.Shared.release(move a.ctrl)
+}
+
+/// Totals returned by [[run_pool]].
+@derive(Copy)
+pub struct PoolStats {
+    pub rows: u64
+    pub batches: u64
+    pub chunks: u64
+    pub threads: u64
+}
+
+/// Estimated peak working memory of one in-flight chunk (4x input bytes plus 1 MiB slack).
+priv fn est_chunk_mem(span: ChunkSpan) -> u64 {
+    let len: u64 = span.end - span.start
+    let quad: u64 = len.checked_mul(4u64) catch { std.Overflow { .. } => u64.MAX }
+    quad.checked_add(1_048_576u64) catch { std.Overflow { .. } => u64.MAX }
+}
+
+/// Incremental producer/pool/writer pipeline.
+///
+/// The calling thread is the writer: it pulls chunk spans from `scanner` on demand (seed spans
+/// first), publishes job slots to `concurrency` persistent workers while the in-flight count
+/// fits the ring and the memory budget, and writes completed chunks to the IPC stream strictly
+/// in index order as soon as they become ready. There are no per-wave barriers and no threads
+/// are spawned per wave.
+pub fn run_pool(
+    mut sink: OutSink,
+    mut stream: IpcStream,
+    path: str,
+    data: [u8],
+    names: Vec<str>,
+    kinds: Vec<ColType>,
+    markers: Vec<str>,
+    dicts: Vec<DictTable>,
+    cfg: ChunkCfg,
+    mut scanner: SpanScanner,
+    seed: Vec<ChunkSpan>,
+    concurrency: u64,
+    memory_budget: u64,
+) -> PoolStats needs { std.sys.Fs, std.sys.Stdio, std.sys.Threads, std.sys.SleepSys } fails { AppError } {
+    let cap: u64 = min_u64(concurrency * 2u64, 64u64)
+    let init_chunk_len: u64 = if seed.len() > 0u64 { seed[0].end - seed[0].start } else { 0u64 }
+    let ctrl_init: PoolCtrl = PoolCtrl {
+        published: std.sync.Atomic.new(0u64),
+        claimed: std.sync.Atomic.new(0u64),
+        done: std.sync.Atomic.new(0u64),
+        state: std.Vec.zeroed_atomic_u64(cap),
+        handle: std.Vec.zeroed_atomic_u64(cap),
+        jstart: std.Vec.zeroed_atomic_u64(cap),
+        jend: std.Vec.zeroed_atomic_u64(cap),
+    }
+    let ctrl: std.sync.Shared<PoolCtrl> = std.sync.Shared.new(ctrl_init)
+    let threads: Vec<std.sys.Thread<()>> = Vec.with_capacity<std.sys.Thread<()>>(concurrency)
+    let spawn_failed: bool = false
+    let spawn_err: std.sys.IoError = std.sys.IoError { kind: .Invalid, path: "" }
+    let opts: std.sys.Thread.Options = std.sys.Thread.Options { stack_bytes: .Some(1_048_576u64) }
+    let t: u64 = 0u64
+    while t < concurrency && !spawn_failed {
+        let arg: PoolWorkerArg = PoolWorkerArg {
+            path: path.clone(),
+            kinds: kinds.clone(),
+            markers: markers.clone(),
+            dicts: dicts.clone(),
+            cfg,
+            init_chunk_len,
+            ctrl: ctrl.share(),
+        }
+        match std.sys.Thread.spawn(move arg, opts, pool_worker) {
+            .Ok(th) => {
+                threads.push(th)
+                t += 1u64
+            }
+            .Err(se) => {
+                let a2: PoolWorkerArg = se.arg
+                spawn_failed = true
+                spawn_err = se.error
+                std.sync.Shared.release(move a2.ctrl)
+            }
+        }
+    }
+
+    let fatal: Option<AppError> = if spawn_failed { .Some(AppError.Io { e: spawn_err }) } else { .None }
+    let rows: u64 = 0u64
+    let batches: u64 = 0u64
+    let chunks_used: u64 = 0u64
+    let next_write: u64 = 0u64
+    let dispatched: u64 = 0u64
+    let inflight: u64 = 0u64
+    let inflight_bytes: u64 = 0u64
+    let seed_pos: u64 = 0u64
+    let scan_done: bool = false
+    let scan_err: Option<csv.Error> = .None
+    let spans: Vec<ChunkSpan> = Vec.with_capacity<ChunkSpan>(16u64)
+    let ests: Vec<u64> = Vec.with_capacity<u64>(16u64)
+    // A span already scanned but deferred because the memory budget was full; it is dispatched
+    // on a later iteration without rescanning, so no span is ever dropped.
+    let have_pending: bool = false
+    let pending_span: ChunkSpan = ChunkSpan { start: 0u64, end: 0u64 }
+    let spin: u64 = 0u64
+    let stop: bool = fatal is .Some(_)
+    while !stop {
+        let progressed: bool = false
+        // Producer side: scan chunk spans on demand and publish job slots while capacity allows.
+        while !scan_done && inflight < cap && fatal is .None {
+            let next_sp: Option<ChunkSpan> = if have_pending {
+                have_pending = false
+                .Some(pending_span)
+            } else if seed_pos < seed.len() {
+                let sp: ChunkSpan = seed[seed_pos]
+                seed_pos += 1u64
+                .Some(sp)
+            } else {
+                let sr: Result<Option<ChunkSpan>, csv.Error> = scanner.next_span(data)
+                match sr {
+                    .Ok(o) => o
+                    .Err(e) => {
+                        scan_err = .Some(e)
+                        scan_done = true
+                        .None
+                    }
+                }
+            }
+            match next_sp {
+                .None => {
+                    if scan_err is .None {
+                        scan_done = true
+                    }
+                }
+                .Some(sp) => {
+                    let est: u64 = est_chunk_mem(sp)
+                    if inflight > 0u64 && inflight_bytes + est > memory_budget {
+                        pending_span = sp
+                        have_pending = true
+                        break
+                    }
+                    let slot: u64 = dispatched % cap
+                    ctrl.with { c => {
+                        c.jstart[slot].store(sp.start, .Relaxed)
+                        c.jend[slot].store(sp.end, .Relaxed)
+                        c.published.store(dispatched + 1u64, .Release)
+                    } }
+                    spans.push(sp)
+                    ests.push(est)
+                    dispatched += 1u64
+                    inflight += 1u64
+                    inflight_bytes += est
+                    progressed = true
+                }
+            }
+        }
+        // Writer side: consume completed chunks strictly in input order.
+        while next_write < dispatched && fatal is .None {
+            let slot: u64 = next_write % cap
+            let st: u64 = ctrl.with { c => c.state[slot].load(.Acquire) }
+            if st == 0u64 {
+                break
+            }
+            let h: u64 = ctrl.with { c => c.handle[slot].load(.Relaxed) }
+            ctrl.with { c => c.state[slot].store(0u64, .Release) }
+            let sp: ChunkSpan = spans[next_write]
+            let est: u64 = ests[next_write]
+            inflight -= 1u64
+            inflight_bytes -= est
+            if st == 2u64 {
+                fatal = .Some(AppError.Io { e: std.sys.IoError { kind: .Other { code: 0 }, path: "input" } })
+                break
+            }
+            let got: Option<ChunkOutcome> = std.hot.try_box_into_inner<ChunkOutcome>(h)
+            match got {
+                .None => {
+                    fatal = .Some(AppError.Io { e: std.sys.IoError { kind: .Invalid, path: "input" } })
+                    break
+                }
+                .Some(outcome) => {
+                    match outcome {
+                        .Ok { payload } => {
+                            if payload.rows > 0u64 {
+                                stream.add_chunk(mut sink, payload.bytes.view_of(), payload.meta_len, payload.body_len) catch {
+                                    e => {
+                                        fatal = .Some(e)
+                                    }
+                                }
+                                if fatal is .None {
+                                    rows += payload.rows
+                                    batches += 1u64
+                                    chunks_used += 1u64
+                                }
+                            }
+                        }
+                        .Fail { f } => {
+                            fatal = .Some(translate_fail(f, sp, data, rows, names))
+                        }
+                    }
+                    next_write += 1u64
+                    progressed = true
+                    if fatal is .Some(_) {
+                        break
+                    }
+                }
+            }
+        }
+        if fatal is .Some(_) {
+            break
+        }
+        if scan_done && next_write == dispatched {
+            break
+        }
+        if progressed {
+            spin = 0u64
+        } else if spin < 256u64 {
+            spin += 1u64
+        } else {
+            let _ = std.sys.SleepSys.usleep(20i32)
+            spin = 0u64
+        }
+    }
+
+    // If the incremental scanner hit a CSV syntax error, only surface it after every earlier
+    // dispatched chunk has been drained and checked, so the reported error is deterministic
+    // and is the first error in file order.
+    let final_fatal: Option<AppError> = match fatal {
+        .Some(e) => .Some(e),
+        .None => match scan_err {
+            .Some(e) => .Some(AppError.Csv { e }),
+            .None => .None,
+        },
+    }
+
+    // Teardown, in every exit path: stop workers, join them, then drain any outcome boxes that
+    // were published after the writer stopped.
+    ctrl.with { c => c.done.store(1u64, .Release) }
+    for th in move threads {
+        std.sys.Thread.join(move th)
+    }
+    let k: u64 = 0u64
+    while k < cap {
+        let st: u64 = ctrl.with { c => c.state[k].load(.Acquire) }
+        if st == 1u64 {
+            let h: u64 = ctrl.with { c => c.handle[k].load(.Relaxed) }
+            ctrl.with { c => c.state[k].store(0u64, .Release) }
+            let got: Option<ChunkOutcome> = std.hot.try_box_into_inner<ChunkOutcome>(h)
+            match got {
+                .Some(_) => {}
+                .None => {}
+            }
+        }
+        k += 1u64
+    }
+    std.sync.Shared.release(move ctrl)
+
+    match final_fatal {
+        .Some(e) => fail e,
+        .None => PoolStats { rows, batches, chunks: chunks_used, threads: concurrency },
+    }
+}

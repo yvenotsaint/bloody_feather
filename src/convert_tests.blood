@@ -1,7 +1,7 @@
 namespace bloody_feather
 
 /// Write `csv_text` to a temp file, run convert_file, return the output bytes.
-priv fn convert_text(csv_text: str, conv: ConvOpts, force: bool) -> Result<(std.bytes.Bytes, Stats), AppError> needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Threads, std.os.Libc } {
+priv fn convert_text(csv_text: str, conv: ConvOpts, force: bool) -> Result<(std.bytes.Bytes, Stats), AppError> needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Threads, std.os.Libc, std.sys.SleepSys } {
     let td = std.r#test.TempDir.with_prefix("c2f") catch { e => return .Err(AppError.Io { e }) }
     defer std.r#test.TempDir.close_quiet(move td)
     let inp: str = td.join("in.csv") catch { e => return .Err(AppError.Io { e }) }
@@ -60,7 +60,7 @@ priv fn col_type_name(reader: arrow.FileReader, col: u64) -> str {
 }
 
 test "basic header + values + null semantics" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.sys.SleepSys } {
         let conv: ConvOpts = ConvOpts {}
         let res = convert_text("name,age,city\n\"Alice\",30,NYC\nBob,25,\"Los Angeles\"\n\"Charlie \"\"C\"\"\",,SF\n", conv, false) catch {
             e => { assert false; return }
@@ -90,7 +90,7 @@ test "basic header + values + null semantics" {
 }
 
 test "quoted empty string versus unquoted empty null" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.sys.SleepSys } {
         let res = convert_text("h1,h2\n\"\",\n", ConvOpts {}, false) catch { e => { assert false; return } }
         let (bytes, stats) = res
         assert stats.rows == 1u64
@@ -103,7 +103,7 @@ test "quoted empty string versus unquoted empty null" {
 }
 
 test "no-headers names and row count" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.sys.SleepSys } {
         let conv: ConvOpts = ConvOpts {}; conv.no_headers = true
         let res = convert_text("1,2\n3,4\n", conv, false) catch { e => { assert false; return } }
         let (bytes, stats) = res
@@ -116,7 +116,7 @@ test "no-headers names and row count" {
 }
 
 test "explicit names keep first row as data" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.sys.SleepSys } {
         let conv: ConvOpts = ConvOpts {}; conv.names = ["x", "y"]
         let res = convert_text("1,2\n3,4\n", conv, false) catch { e => { assert false; return } }
         let (bytes, stats) = res
@@ -129,7 +129,7 @@ test "explicit names keep first row as data" {
 }
 
 test "empty header names and duplicates are made unique" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.sys.SleepSys } {
         let res = convert_text("a,a,,b\n1,2,3,4\n", ConvOpts {}, false) catch { e => { assert false; return } }
         let (bytes, stats) = res
         assert stats.cols == 4u64
@@ -142,7 +142,7 @@ test "empty header names and duplicates are made unique" {
 }
 
 test "short row pads with nulls; long row is an error" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.sys.SleepSys } {
         let conv: ConvOpts = ConvOpts {}
         let res = convert_text("a,b,c\n1\n", conv, false) catch { e => { assert false; return } }
         let (bytes, stats) = res
@@ -165,7 +165,7 @@ test "short row pads with nulls; long row is an error" {
 }
 
 test "blank lines are skipped; strict rejects them and short rows" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.sys.SleepSys } {
         let conv: ConvOpts = ConvOpts {}
         let res = convert_text("a,b\n\n1,2\n\n3,4\n", conv, false) catch { e => { assert false; return } }
         let (_, stats) = res
@@ -182,7 +182,7 @@ test "blank lines are skipped; strict rejects them and short rows" {
 }
 
 test "quoted newlines CRLF and escaped quotes round-trip" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.sys.SleepSys } {
         let res = convert_text("k,v\r\n\"line1\nline2\",\"a\"\"b\"\r\nplain,ok\r\n", ConvOpts {}, false) catch { e => { assert false; return } }
         let (bytes, stats) = res
         assert stats.rows == 2u64
@@ -195,7 +195,7 @@ test "quoted newlines CRLF and escaped quotes round-trip" {
 }
 
 test "tsv delimiter and BOM handling" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.sys.SleepSys } {
         let tsv: ConvOpts = ConvOpts {}; tsv.delimiter = '\t'
         let res = convert_text("a\tb\n1\t2\n", tsv, false) catch { e => { assert false; return } }
         let (bytes, stats) = res
@@ -218,7 +218,7 @@ test "tsv delimiter and BOM handling" {
 }
 
 test "multi-batch row group size and file integrity" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.sys.SleepSys } {
         let conv: ConvOpts = ConvOpts {}; conv.row_group_size = 2u64
         let res = convert_text("n\n1\n2\n3\n4\n5\n", conv, false) catch { e => { assert false; return } }
         let (bytes, stats) = res
@@ -238,7 +238,7 @@ test "multi-batch row group size and file integrity" {
 }
 
 test "header-only and empty input produce valid zero-row files" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.sys.SleepSys } {
         let h = convert_text("a,b\n", ConvOpts {}, false) catch { e => { assert false; return } }
         let (hb, hs) = h
         assert hs.rows == 0u64
@@ -259,7 +259,7 @@ test "header-only and empty input produce valid zero-row files" {
 }
 
 test "invalid UTF-8 is rejected as a type error" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.sys.SleepSys } {
         let td = std.r#test.TempDir.with_prefix("c2f") catch { e => { assert false; return } }
         defer std.r#test.TempDir.close_quiet(move td)
         let inp = td.join("in.csv") catch { e => { assert false; return } }
@@ -276,7 +276,7 @@ test "invalid UTF-8 is rejected as a type error" {
 }
 
 test "output exists without force is exit 5; with force overwrites" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.sys.SleepSys } {
         let td = std.r#test.TempDir.with_prefix("c2f") catch { e => { assert false; return } }
         defer std.r#test.TempDir.close_quiet(move td)
         let inp = td.join("in.csv") catch { e => { assert false; return } }
@@ -296,7 +296,7 @@ test "output exists without force is exit 5; with force overwrites" {
 }
 
 test "inference types a mixed file and values round-trip" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.sys.SleepSys } {
         let csv_text: str = "id,name,score,big,ratio,flag,empty,neg\n1,Alice,1.5,18446744073709551615,3.25,true,,10\n2,Bob,-2,0,1e3,FALSE,,-5\n3,\"Charlie \"\"C\"\"\",3.0,42,0.5,True,,0\n"
         let res = convert_text(csv_text, ConvOpts {}, false) catch { e => { assert false; return } }
         let (bytes, stats) = res
@@ -328,7 +328,7 @@ test "inference types a mixed file and values round-trip" {
 }
 
 test "infer-rows 0 makes every column Utf8" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.sys.SleepSys } {
         let conv: ConvOpts = ConvOpts {}; conv.infer_rows = 0u64
         let res = convert_text("a,b,c\n1,true,1.5\n", conv, false) catch { e => { assert false; return } }
         let (bytes, _) = res
@@ -340,7 +340,7 @@ test "infer-rows 0 makes every column Utf8" {
 }
 
 test "-t overrides a column type by name and by number" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.sys.SleepSys } {
         let conv: ConvOpts = ConvOpts {}
         let o1: Vec<TypeOverride> = [TypeOverride { col: "id", ty: ColType.Utf8 }]
         conv.type_overrides = o1
@@ -363,7 +363,7 @@ test "-t overrides a column type by name and by number" {
 }
 
 test "-t with a wrong value type is exit 4 and names row and column" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.sys.SleepSys } {
         let conv: ConvOpts = ConvOpts {}
         let ovs: Vec<TypeOverride> = [TypeOverride { col: "id", ty: ColType.Int64 }]
         conv.type_overrides = ovs
@@ -381,7 +381,7 @@ test "-t with a wrong value type is exit 4 and names row and column" {
 }
 
 test "inferred column that meets a later non-conforming value fails exit 4" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.sys.SleepSys } {
         let conv: ConvOpts = ConvOpts {}; conv.infer_rows = 1u64
         let r = convert_text("n\n1\nxyz\n", conv, false)
         let code: u8 = match r { .Ok(_) => 0u8, .Err(e) => e.exit_code() }
@@ -390,7 +390,7 @@ test "inferred column that meets a later non-conforming value fails exit 4" {
 }
 
 test "schema file types override inference and validate column names" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.sys.SleepSys } {
         let conv: ConvOpts = ConvOpts {}
         conv.schema_names = ["id", "name"]
         conv.schema_kinds = [ColType.UInt64, ColType.Utf8]
@@ -416,7 +416,7 @@ test "schema file types override inference and validate column names" {
 }
 
 test "null markers become null in inference and values" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.sys.SleepSys } {
         let conv: ConvOpts = ConvOpts {}
         let mk: Vec<str> = ["NA", "null"]
         conv.null_markers = mk
@@ -432,7 +432,7 @@ test "null markers become null in inference and values" {
 }
 
 test "typed multi-batch file reads back with right values per batch" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.sys.SleepSys } {
         let conv: ConvOpts = ConvOpts {}; conv.row_group_size = 2u64
         let res = convert_text("a,b\n1,true\n2,false\n3,true\n4,\n5,false\n", conv, false) catch { e => { assert false; return } }
         let (bytes, stats) = res
@@ -451,7 +451,7 @@ test "typed multi-batch file reads back with right values per batch" {
 }
 
 test "quoted numeric values still infer and parse as numbers" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.sys.SleepSys } {
         let res = convert_text("n\n\"42\"\n\"7\"\n", ConvOpts {}, false) catch { e => { assert false; return } }
         let (bytes, _) = res
         let reader = arrow.FileReader.new(bytes.view_of()) catch { e => { assert false; return } }
@@ -462,7 +462,7 @@ test "quoted numeric values still infer and parse as numbers" {
 }
 
 test "M2 output is byte-identical across thread counts" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.sys.SleepSys } {
         let mut_rows: std.bytes.Bytes = std.bytes.Bytes.new()
         mut_rows.push_str("id,name,score,flag\n")
         for i in 0u64..40u64 {
@@ -499,7 +499,7 @@ test "M2 output is byte-identical across thread counts" {
 }
 
 test "M2 quoted newlines and CRLF survive chunk boundaries in parallel" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.sys.SleepSys } {
         let text: str = "k,v\r\n\"line1\nline2\",\"a\"\"b\"\r\nplain,ok\r\n\"x,y\",z\r\nend,1\r\n"
         let conv: ConvOpts = ConvOpts {}; conv.row_group_size = 1u64; conv.threads = 4u64
         let res = convert_text(text, conv, true) catch { e => { assert false; return } }
@@ -520,7 +520,7 @@ test "M2 quoted newlines and CRLF survive chunk boundaries in parallel" {
 }
 
 test "M2 strict blank line error reports global line in later chunk" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.sys.SleepSys } {
         let conv: ConvOpts = ConvOpts {}; conv.row_group_size = 2u64; conv.threads = 4u64; conv.strict = true
         let r = convert_text("a\n1\n2\n\n3\n", conv, true)
         let msg: str = match r {
@@ -535,7 +535,7 @@ test "M2 strict blank line error reports global line in later chunk" {
 }
 
 test "M2 cell type error reports global row across chunks" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.sys.SleepSys } {
         let conv: ConvOpts = ConvOpts {}; conv.row_group_size = 2u64; conv.threads = 4u64
         let ovs: Vec<TypeOverride> = [TypeOverride { col: "n", ty: ColType.Int64 }]
         conv.type_overrides = ovs
@@ -553,7 +553,7 @@ test "M2 cell type error reports global row across chunks" {
 }
 
 test "M2 ragged row error reports global line across chunks" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.sys.SleepSys } {
         let conv: ConvOpts = ConvOpts {}; conv.row_group_size = 2u64; conv.threads = 4u64
         let r = convert_text("a,b\n1,2\n3,4\n5,6,7\n", conv, true)
         let msg: str = match r {
@@ -569,7 +569,7 @@ test "M2 ragged row error reports global line across chunks" {
 }
 
 test "M2 malformed CSV error has global line and byte offset" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.sys.SleepSys } {
         let conv: ConvOpts = ConvOpts {}; conv.row_group_size = 2u64; conv.threads = 4u64
         // unclosed quote starts at line 3, byte 9
         let r = convert_text("a,b\n1,2\n\"unclosed\n", conv, true)
@@ -586,7 +586,7 @@ test "M2 malformed CSV error has global line and byte offset" {
 }
 
 test "M2 tiny memory budget still produces identical output" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.sys.SleepSys } {
         let mut_b: std.bytes.Bytes = std.bytes.Bytes.new()
         mut_b.push_str("n\n")
         for i in 0u64..30u64 {
@@ -609,7 +609,7 @@ test "M2 tiny memory budget still produces identical output" {
 }
 
 test "M2 headerless parallel chunking with type inference" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.sys.SleepSys } {
         let conv: ConvOpts = ConvOpts {}; conv.no_headers = true; conv.row_group_size = 3u64; conv.threads = 4u64
         let res = convert_text("1,true\n2,false\n3,true\n4,false\n5,true\n6,false\n7,true\n", conv, true) catch { e => { assert false; return } }
         let (bytes, stats) = res
@@ -622,7 +622,7 @@ test "M2 headerless parallel chunking with type inference" {
 }
 
 test "M3 Date32, Timestamp, Decimal128, Dictionary round-trip through the converter" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.sys.SleepSys } {
         let conv: ConvOpts = ConvOpts {}; conv.row_group_size = 2u64; conv.threads = 4u64
         conv.type_overrides = [
             TypeOverride { col: "d", ty: ColType.Date32 },

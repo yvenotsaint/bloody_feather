@@ -3,8 +3,156 @@ namespace bloody_feather
 /// Largest offset an Arrow `Utf8` column can hold (`i32` offset buffer).
 const UTF8_MAX_OFFSET: u64 = 2_147_483_647u64
 
-/// Builder for one Arrow column of type [[ColType]]. Buffers are grown in place and adopted
-/// without copying at batch finish; validity is a lazy bitmap (zero bytes when no nulls).
+/// LSB-first bit buffer whose backing `Vec<u8>` can be moved out and adopted back without
+/// copying, so a persistent worker keeps its capacity across chunks.
+struct BitBuf {
+    priv data: Vec<u8>
+    priv cur: u8
+    priv cur_bits: u8
+}
+
+fn BitBuf.new() -> BitBuf {
+    BitBuf { data: Vec.new<u8>(), cur: 0u8, cur_bits: 0u8 }
+}
+
+fn BitBuf.with_capacity(bits: u64) -> BitBuf {
+    let bytes: u64 = (bits + 7u64) / 8u64
+    BitBuf { data: Vec.with_capacity<u8>(bytes), cur: 0u8, cur_bits: 0u8 }
+}
+
+@inline
+fn BitBuf.append(mut b: BitBuf, val: bool) {
+    if val {
+        b.cur = b.cur | (1u8 << b.cur_bits)
+    }
+    b.cur_bits += 1u8
+    if b.cur_bits == 8u8 {
+        b.data.push_byte(b.cur)
+        b.cur = 0u8
+        b.cur_bits = 0u8
+    }
+}
+
+fn BitBuf.append_n(mut b: BitBuf, n: u64, val: bool) {
+    if n == 0u64 {
+        return
+    }
+    let rem: u64 = n
+    if b.cur_bits != 0u8 {
+        let space: u64 = (8u8 - b.cur_bits).to_u64()
+        let take: u64 = if rem < space { rem } else { space }
+        if val {
+            let mask: u8 = (((1u32 << take.to_u32()) - 1u32) << b.cur_bits.to_u32()).to_u8()
+            b.cur = b.cur | mask
+        }
+        b.cur_bits += take.to_u8()
+        rem -= take
+        if b.cur_bits == 8u8 {
+            b.data.push_byte(b.cur)
+            b.cur = 0u8
+            b.cur_bits = 0u8
+        }
+    }
+    if rem == 0u64 {
+        return
+    }
+    let full: u64 = rem >> 3u64
+    if full > 0u64 {
+        let fill: u8 = if val { 0xffu8 } else { 0u8 }
+        let cur_len: u64 = b.data.len()
+        b.data.resize_u8(cur_len + full, fill)
+        rem -= full << 3u64
+    }
+    if rem > 0u64 {
+        if val {
+            b.cur = ((1u32 << rem.to_u32()) - 1u32).to_u8()
+        }
+        b.cur_bits = rem.to_u8()
+    }
+}
+
+fn BitBuf.flush(mut b: BitBuf) {
+    if b.cur_bits != 0u8 {
+        b.data.push_byte(b.cur)
+        b.cur = 0u8
+        b.cur_bits = 0u8
+    }
+}
+
+fn BitBuf.take_bytes(mut b: BitBuf) -> Vec<u8> {
+    b.flush()
+    let out: Vec<u8> = move b.data
+    b.data = Vec.new<u8>()
+    out
+}
+
+fn BitBuf.adopt(mut b: BitBuf, move v: Vec<u8>) {
+    b.data = move v
+    b.data.clear()
+    b.cur = 0u8
+    b.cur_bits = 0u8
+}
+
+fn BitBuf.reset(mut b: BitBuf) {
+    b.data.clear()
+    b.cur = 0u8
+    b.cur_bits = 0u8
+}
+
+/// Lazy validity bitmap: allocates no bytes while every row is valid. Like [[BitBuf]] it can
+/// hand its bytes to an IPC message and reclaim them for the next chunk.
+struct NullBits {
+    priv bits: BitBuf
+    priv active: bool
+    priv len: u64
+    priv nulls: u64
+}
+
+fn NullBits.new() -> NullBits {
+    NullBits { bits: BitBuf.new(), active: false, len: 0u64, nulls: 0u64 }
+}
+
+@inline
+fn NullBits.append_valid(mut n: NullBits) {
+    if n.active {
+        n.bits.append(true)
+    }
+    n.len += 1u64
+}
+
+@inline
+fn NullBits.append_null(mut n: NullBits) {
+    if !n.active {
+        n.bits.append_n(n.len, true)
+        n.active = true
+    }
+    n.bits.append(false)
+    n.nulls += 1u64
+    n.len += 1u64
+}
+
+fn NullBits.take_validity(mut n: NullBits) -> Vec<u8> {
+    let out: Vec<u8> = if n.nulls > 0u64 { n.bits.take_bytes() } else { Vec.new<u8>() }
+    n.active = false
+    n.len = 0u64
+    n.nulls = 0u64
+    out
+}
+
+fn NullBits.adopt_validity(mut n: NullBits, move v: Vec<u8>) {
+    if v.len() == 0u64 {
+        n.bits.reset()
+    } else {
+        n.bits.adopt(move v)
+    }
+    n.active = false
+    n.len = 0u64
+    n.nulls = 0u64
+}
+
+/// Builder for one Arrow column of type [[ColType]]. Buffers are grown in place; a persistent
+/// worker can [[ColBuild.take_raw]] them for one message and [[ColBuild.adopt_raw]] the same
+/// allocations back for the next chunk, so steady-state conversion does not reallocate.
 pub struct ColBuild {
     priv kind: ColType
     priv rows: u64
@@ -12,12 +160,12 @@ pub struct ColBuild {
     /// Date32 4 bytes, Decimal128 16 bytes, Dictionary Int32 keys 4 bytes.
     priv fixed: Vec<u8>
     /// Boolean values, LSB-first.
-    priv bits: arrow.BitmapBuilder
+    priv bits: BitBuf
     /// Utf8 (i32) / LargeUtf8 (i64) offsets; starts with a single 0.
     priv offs: Vec<u8>
     /// Utf8 / LargeUtf8 data bytes.
     priv data: Vec<u8>
-    priv nulls: arrow.NullBuilder
+    priv nulls: NullBits
     /// Sorted dictionary for a `Dictionary` column (empty for other kinds).
     priv dict: DictTable
 }
@@ -36,9 +184,9 @@ pub fn ColBuild.new_dict(move kind: ColType, row_cap: u64, data_cap: u64, move d
         .Decimal128 { .. } => Vec.with_capacity<u8>(row_cap * 16u64),
         _ => Vec.new<u8>(),
     }
-    let bits: arrow.BitmapBuilder = match kind {
-        .Boolean => arrow.BitmapBuilder.with_capacity(row_cap),
-        _ => arrow.BitmapBuilder.new(),
+    let bits: BitBuf = match kind {
+        .Boolean => BitBuf.with_capacity(row_cap),
+        _ => BitBuf.new(),
     }
     let offs: Vec<u8> = match kind {
         .Utf8 => {
@@ -65,7 +213,7 @@ pub fn ColBuild.new_dict(move kind: ColType, row_cap: u64, data_cap: u64, move d
         bits: move bits,
         offs: move offs,
         data: move data,
-        nulls: arrow.NullBuilder.with_capacity(row_cap),
+        nulls: NullBits.new(),
         dict: move dict,
     }
 }
@@ -241,30 +389,72 @@ pub fn push_record(
     }
 }
 
-/// Convert the builder into IPC-ready raw buffers (moves value buffers without copying;
-/// copies only the small validity/boolean bitmaps). UTF-8 data is validated once per batch.
-pub fn ColBuild.to_raw(move b: ColBuild) -> RawCol fails { arrow.Error } {
+/// Move the builder's buffers into an IPC-ready [[RawCol]]. UTF-8 data is validated once per
+/// batch before any buffer moves; the builder keeps its remaining empty allocations for
+/// [[ColBuild.adopt_raw]].
+pub fn ColBuild.take_raw(mut b: ColBuild) -> RawCol fails { arrow.Error } {
     let rows: u64 = b.rows
-    let nb: arrow.NullBuffer = b.nulls.finish()
-    let nc: u64 = nb.null_count()
-    let validity: Vec<u8> = if nc > 0u64 { nb.raw_bytes().to_vec() } else { [] }
-    let kind: RawColKind = match b.kind {
-        .Null => .Empty
-        .Boolean => {
-            let vb: arrow.Buffer = b.bits.finish_buffer()
-            let bytes: Vec<u8> = vb.as_bytes().to_vec()
-            .One { values: move bytes }
-        }
-        .Int64 | .UInt64 | .Float64 | .Date32 | .Timestamp { .. } | .Decimal128 { .. } | .Dictionary => {
-            .One { values: move b.fixed }
-        }
+    match b.kind {
         .Utf8 | .LargeUtf8 => {
             // Validate the column's UTF-8 once per batch (as BinaryArray.from_parts did).
             std.bytes.validate_utf8(b.data.view_of()) catch { _ => fail arrow.Error.InvalidUtf8 }
-            .Two { offsets: move b.offs, data: move b.data }
+        }
+        _ => {}
+    }
+    let null_count: u64 = b.nulls.nulls
+    let validity: Vec<u8> = b.nulls.take_validity()
+    let kind: RawColKind = match b.kind {
+        .Null => RawColKind.Empty
+        .Boolean => {
+            let values: Vec<u8> = b.bits.take_bytes()
+            RawColKind.One { values: move values }
+        }
+        .Int64 | .UInt64 | .Float64 | .Date32 | .Timestamp { .. } | .Decimal128 { .. } | .Dictionary => {
+            let values: Vec<u8> = move b.fixed
+            b.fixed = Vec.new<u8>()
+            RawColKind.One { values: move values }
+        }
+        .Utf8 | .LargeUtf8 => {
+            let offsets: Vec<u8> = move b.offs
+            let data: Vec<u8> = move b.data
+            b.offs = Vec.new<u8>()
+            b.data = Vec.new<u8>()
+            RawColKind.Two { offsets: move offsets, data: move data }
         }
     }
-    RawCol { rows, null_count: nc, validity, kind }
+    b.rows = 0u64
+    RawCol { rows, null_count, validity, kind }
+}
+
+/// Reclaim the buffers of a [[RawCol]] produced by [[ColBuild.take_raw]]: every `Vec` is
+/// cleared but keeps its allocation, so the builder is empty and capacity-hot for the next chunk.
+pub fn ColBuild.adopt_raw(mut b: ColBuild, move r: RawCol) {
+    let RawCol { validity, kind, .. } = move r
+    b.nulls.adopt_validity(move validity)
+    match move kind {
+        .Empty => {}
+        .One { values } => {
+            match b.kind {
+                .Boolean => { b.bits.adopt(move values) }
+                .Null => {}
+                _ => {
+                    b.fixed = move values
+                    b.fixed.clear()
+                }
+            }
+        }
+        .Two { offsets, data } => {
+            b.offs = move offsets
+            b.offs.clear()
+            match b.kind {
+                .Utf8 => b.offs.push_u32_le(0u32),
+                _ => b.offs.push_u64_le(0u64),
+            }
+            b.data = move data
+            b.data.clear()
+        }
+    }
+    b.rows = 0u64
 }
 
 /// One fresh builder per column, sized for one batch.

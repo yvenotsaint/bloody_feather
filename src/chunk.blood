@@ -154,67 +154,252 @@ impl csv.RowSink for ChunkSink {
     }
 }
 
-/// Convert one chunk slice into at most one serialized IPC RecordBatch message. Pure apart
-/// from reading `data` and the borrowed name/type lists, so it runs on any worker thread.
-pub fn process_chunk(
-    span: ChunkSpan,
-    data: [u8],
-    kinds: [ColType],
-    markers: [str],
-    dicts: [DictTable],
-    cfg: ChunkCfg,
-) -> Result<ChunkPayload, ChunkFail> {
-    let chunk: [u8] = data[span.start..span.end]
-    let r: Result<ChunkPayload, ChunkFail> = try {
-        .Ok(process_chunk_inner(chunk, kinds, markers, dicts, cfg)?)
-    } catch {
-        e => .Err(e)
-    }
-    r
-}
-
-priv fn process_chunk_inner(
+/// Scan one chunk's CSV records into `builders`, returning the builder set and the number of
+/// data rows appended. Since the sink owns the builder set, the caller can move buffers out
+/// and reclaim them afterwards without aliasing.
+priv fn scan_owned_builders(
+    move builders: Vec<ColBuild>,
     chunk: [u8],
-    kinds: [ColType],
     markers: [str],
-    dicts: [DictTable],
+    has_markers: bool,
+    strict: bool,
     cfg: ChunkCfg,
-) -> ChunkPayload fails { ChunkFail } {
+) -> Result<(Vec<ColBuild>, u64), ChunkFail> {
     let opts: csv.Options = cfg.csv_options()
-    let ncols: u64 = kinds.len()
-    if ncols == 0u64 || chunk.len() == 0u64 {
-        return ChunkPayload { bytes: [], meta_len: 0u64, body_len: 0u64, rows: 0u64 }
-    }
-    // Estimate the per-column string share from the chunk size instead of reserving the whole
-    // chunk for every string column: text columns are typically 2-4x narrower than the row.
-    let nk: u64 = if kinds.len() > 0u64 { kinds.len() } else { 1u64 }
-    let share: u64 = chunk.len() / nk * 2u64
-    let data_cap: u64 = if share > 4096u64 { share } else { 4096u64 }
-    let builders: Vec<ColBuild> = new_builders(kinds, cfg.row_group_size, data_cap, dicts)
+    let ncols: u64 = builders.len()
     let sink: ChunkSink = ChunkSink {
-        builders: move builders,
+        builders,
         scratch: std.bytes.Bytes.new(),
         opts,
         markers: markers.to_vec(),
-        has_markers: cfg.has_markers,
-        strict: cfg.strict,
+        has_markers,
+        strict,
         ncols,
         rows: 0u64,
         prev_next: 0u64,
         failed: false,
         fail: ChunkFail.Io { kind: .Invalid },
     }
-    let _ = csv.scan_rows(chunk, opts, mut sink) catch { e => fail ChunkFail.Csv { e } }
-    if sink.failed { fail sink.fail }
-    let rows: u64 = sink.rows
-    if rows == 0u64 {
-        return ChunkPayload { bytes: [], meta_len: 0u64, body_len: 0u64, rows: 0u64 }
+    let _: csv.ScanStats = csv.scan_rows(chunk, opts, mut sink) catch { e => return .Err(ChunkFail.Csv { e }) }
+    if sink.failed {
+        return .Err(sink.fail)
     }
-    let raw: Vec<RawCol> = Vec.with_capacity(sink.builders.len())
-    let builders: Vec<ColBuild> = sink.builders
-    for b in move builders {
-        raw.push(ColBuild.to_raw(move b) catch { e => fail ChunkFail.Arrow { e } })
+    .Ok((sink.builders, sink.rows))
+}
+
+/// Convert one chunk slice into a record-batch message using a reusable builder set.
+/// On success the builders are empty again (their buffers were handed to the message and then
+/// adopted back via [[ColBuild.adopt_raw]]) and keep their high-water capacity for the next
+/// chunk.
+pub fn convert_chunk_reuse(
+    mut builders: Vec<ColBuild>,
+    chunk: [u8],
+    markers: [str],
+    cfg: ChunkCfg,
+) -> Result<ChunkPayload, ChunkFail> {
+    let ncols: u64 = builders.len()
+    if ncols == 0u64 || chunk.len() == 0u64 {
+        return .Ok(ChunkPayload { bytes: [], meta_len: 0u64, body_len: 0u64, rows: 0u64 })
+    }
+    let taken: Vec<ColBuild> = std.mem.replace(mut builders, Vec.new<ColBuild>())
+    let scanned: Result<(Vec<ColBuild>, u64), ChunkFail> = scan_owned_builders(move taken, chunk, markers, cfg.has_markers, cfg.strict, cfg)
+    let pair: (Vec<ColBuild>, u64) = match scanned {
+        .Ok(p) => p,
+        .Err(f) => return .Err(f),
+    }
+    let (back, rows) = pair
+    builders = move back
+    if rows == 0u64 {
+        return .Ok(ChunkPayload { bytes: [], meta_len: 0u64, body_len: 0u64, rows: 0u64 })
+    }
+    let raw: Vec<RawCol> = Vec.with_capacity<RawCol>(ncols)
+    let aborted: bool = false
+    let arrow_err: arrow.Error = arrow.Error.InvalidBuffer
+    for i in 0u64..ncols {
+        let tr: Result<RawCol, arrow.Error> = take_raw_res(mut builders[i])
+        match tr {
+            .Ok(r) => raw.push(r),
+            .Err(e) => {
+                aborted = true
+                arrow_err = e
+                break
+            }
+        }
+    }
+    if aborted {
+        // Return every already-taken buffer to its builder so the reusable set stays intact.
+        while raw.len() > 0u64 {
+            let bi: u64 = raw.len() - 1u64
+            let r: RawCol = raw.pop() catch { std.NotFound { .. } => return .Err(ChunkFail.Arrow { e: arrow_err }) }
+            builders[bi].adopt_raw(move r)
+        }
+        return .Err(ChunkFail.Arrow { e: arrow_err })
     }
     let msg: MsgBytes = write_record_batch_msg(raw.view_of(), rows, cfg.codec)
-    ChunkPayload { bytes: msg.bytes, meta_len: msg.meta_len, body_len: msg.body_len, rows }
+    let n: u64 = raw.len()
+    let j: u64 = 0u64
+    while j < n {
+        let bi: u64 = n - 1u64 - j
+        let r: RawCol = raw.pop() catch { std.NotFound { .. } => break }
+        builders[bi].adopt_raw(move r)
+        j += 1u64
+    }
+    .Ok(ChunkPayload { bytes: msg.bytes, meta_len: msg.meta_len, body_len: msg.body_len, rows })
+}
+
+priv fn take_raw_res(mut b: ColBuild) -> Result<RawCol, arrow.Error> {
+    let r: Result<RawCol, arrow.Error> = try { .Ok(b.take_raw()?) } catch { e => .Err(e) }
+    r
+}
+
+/// Build a reusable builder set sized from the first chunk's byte length: one builder per
+/// column, with a starting string-data capacity proportional to the chunk.
+pub fn reusable_builders(kinds: [ColType], row_group_size: u64, chunk_len: u64, dicts: [DictTable]) -> Vec<ColBuild> {
+    let n: u64 = if kinds.len() > 0u64 { kinds.len() } else { 1u64 }
+    let share: u64 = chunk_len / n * 2u64
+    let data_cap: u64 = if share > 4096u64 { share } else { 4096u64 }
+    new_builders(kinds, row_group_size, data_cap, dicts)
+}
+
+/// Default and bounds for the incremental scanner's index window (bytes).
+const SPAN_WINDOW_MIN: u64 = 65_536u64
+const SPAN_WINDOW_MAX: u64 = 8_388_608u64
+const SPAN_WINDOW_INIT: u64 = 262_144u64
+
+/// Incremental chunk-boundary scanner. Yields [[ChunkSpan]]s on demand by indexing one bounded
+/// window of the CSV at a time, so conversion can begin as soon as the first chunk is known
+/// instead of after a full-file indexing pass. Spans are identical to a single
+/// `csv.index_rows_prefix` pass with the same stride and data start.
+pub struct SpanScanner {
+    priv opts: csv.Options,
+    priv stride: u64,
+    /// Next byte offset to index (a record boundary).
+    priv scan_at: u64,
+    /// Data rows found before `scan_at` (for `row_base`).
+    priv rows_so_far: u64,
+    /// Start of the chunk currently being closed.
+    priv chunk_start: u64,
+    /// Window size for the next index call.
+    priv window: u64,
+    /// Upper bound the adaptive window may grow to.
+    priv window_max: u64,
+    /// Spans discovered in the current window but not yet returned.
+    priv pending: Vec<ChunkSpan>,
+    priv pending_pos: u64,
+    priv done: bool,
+}
+
+/// Start scanning data rows at byte `data_at`; `opts` should have `track_lines: false`.
+pub fn SpanScanner.new(data_at: u64, opts: csv.Options, stride: u64) -> SpanScanner {
+    SpanScanner.new_with_window(data_at, opts, stride, SPAN_WINDOW_INIT, SPAN_WINDOW_MAX)
+}
+
+/// Scanner with explicit initial and maximum window sizes (tests pass tiny values to exercise
+/// cross-window record boundaries and oversized first records).
+pub fn SpanScanner.new_with_window(data_at: u64, opts: csv.Options, stride: u64, window: u64, window_max: u64) -> SpanScanner {
+    let w: u64 = if window < 1u64 { 1u64 } else { window }
+    let wm: u64 = if window_max < w { w } else { window_max }
+    SpanScanner {
+        opts,
+        stride,
+        scan_at: data_at,
+        rows_so_far: 0u64,
+        chunk_start: data_at,
+        window: w,
+        window_max: wm,
+        pending: [],
+        pending_pos: 0u64,
+        done: stride == 0u64,
+    }
+}
+
+pub fn SpanScanner.is_done(s: SpanScanner) -> bool { s.done && s.pending_pos >= s.pending.len() }
+
+/// Return the next chunk span in input order, `.None` when the data region is exhausted.
+pub fn SpanScanner.next_span(mut s: SpanScanner, data: [u8]) -> Result<Option<ChunkSpan>, csv.Error> {
+    let r: Result<Option<ChunkSpan>, csv.Error> = try { .Ok(next_span_inner(mut s, data)?) } catch { e => .Err(e) }
+    r
+}
+
+priv fn next_span_inner(mut s: SpanScanner, data: [u8]) -> Option<ChunkSpan> fails { csv.Error } {
+    if s.pending_pos < s.pending.len() {
+        let sp: ChunkSpan = s.pending[s.pending_pos]
+        s.pending_pos += 1u64
+        if s.pending_pos >= s.pending.len() {
+            s.pending.clear()
+            s.pending_pos = 0u64
+        }
+        return .Some(sp)
+    }
+    if s.done {
+        return .None
+    }
+    while true {
+        if s.scan_at >= data.len {
+            s.done = true
+            if s.chunk_start < data.len {
+                let sp: ChunkSpan = ChunkSpan { start: s.chunk_start, end: data.len }
+                s.chunk_start = data.len
+                return .Some(sp)
+            }
+            return .None
+        }
+        let rem: u64 = data.len - s.scan_at
+        let wlen: u64 = if s.window < rem { s.window } else { rem }
+        let eof: bool = wlen == rem
+        let win: [u8] = data[s.scan_at..s.scan_at + wlen]
+        let offs: Vec<u64> = Vec.with_capacity<u64>(8u64)
+        let res: csv.CountResult = csv.index_rows_prefix(win, 0u64, 1u64, s.opts, eof, s.stride, s.rows_so_far, 0u64, mut offs) catch {
+            e => {
+                let line_base: u64 = line_at_offset(data, s.scan_at)
+                fail shift_csv_error(e, line_base, s.scan_at)
+            }
+        }
+        let i: u64 = 0u64
+        while i < offs.len() {
+            let abs: u64 = s.scan_at + offs[i]
+            if abs > s.chunk_start {
+                s.pending.push(ChunkSpan { start: s.chunk_start, end: abs })
+                s.chunk_start = abs
+            }
+            i += 1u64
+        }
+        s.rows_so_far += res.rows
+        s.scan_at += res.consumed
+        if eof {
+            s.done = true
+            if s.chunk_start < data.len {
+                s.pending.push(ChunkSpan { start: s.chunk_start, end: data.len })
+                s.chunk_start = data.len
+            }
+        } else if res.consumed == 0u64 {
+            // One record is wider than the window: widen and retry from the same offset.
+            let doubled: u64 = s.window.checked_mul(2u64) catch { std.Overflow { .. } => rem }
+            s.window = if doubled < rem { doubled } else { rem }
+        } else if res.rows > 0u64 {
+            s.window = adapt_span_window(res.consumed, res.rows, s.stride, s.window_max)
+        }
+        if s.pending.len() > 0u64 {
+            let sp: ChunkSpan = s.pending[0]
+            s.pending_pos = 1u64
+            if s.pending_pos >= s.pending.len() {
+                s.pending.clear()
+                s.pending_pos = 0u64
+            }
+            return .Some(sp)
+        }
+        if s.done {
+            return .None
+        }
+    }
+    .None
+}
+
+/// Pick the next window so it covers roughly two chunks of the observed average row width.
+priv fn adapt_span_window(consumed: u64, rows: u64, stride: u64, window_max: u64) -> u64 {
+    let avg: u64 = consumed / rows
+    let per_chunk: u64 = avg.checked_mul(stride) catch { std.Overflow { .. } => window_max }
+    let want: u64 = per_chunk.checked_mul(2u64) catch { std.Overflow { .. } => window_max }
+    let lo: u64 = if want < SPAN_WINDOW_MIN { SPAN_WINDOW_MIN } else { want }
+    if lo > window_max { window_max } else { lo }
 }

@@ -51,7 +51,7 @@ priv fn convert_file(
     conv: ConvOpts,
     force: bool,
     durable: bool,
-) -> Result<Stats, AppError> needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Threads, std.os.Libc } {
+) -> Result<Stats, AppError> needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Threads, std.os.Libc, std.sys.SleepSys } {
     // Input: stdin ('-') is spooled to a scratch file so the mmap-based pipeline can read it.
     let spooled_path: str = ""
     if in_path == "-" {
@@ -140,12 +140,12 @@ priv fn close_map_quiet(move m: std.ReadMap) -> bool {
 }
 
 /// Run the pipeline with any failure captured as `AppError`.
-pub fn pipeline(mut sink: OutSink, data: [u8], path: str, conv: ConvOpts) -> Result<Stats, AppError> needs { std.sys.Fs, std.sys.Stdio, std.sys.Threads, std.os.Libc } {
+pub fn pipeline(mut sink: OutSink, data: [u8], path: str, conv: ConvOpts) -> Result<Stats, AppError> needs { std.sys.Fs, std.sys.Stdio, std.sys.Threads, std.os.Libc, std.sys.SleepSys } {
     let r: Result<Stats, AppError> = try { .Ok(pipeline_body(mut sink, data, path, conv)?) } catch { e => .Err(e) }
     r
 }
 
-priv fn pipeline_body(mut sink: OutSink, data: [u8], path: str, conv: ConvOpts) -> Stats needs { std.sys.Fs, std.sys.Stdio, std.sys.Threads, std.os.Libc } fails { AppError } {
+priv fn pipeline_body(mut sink: OutSink, data: [u8], path: str, conv: ConvOpts) -> Stats needs { std.sys.Fs, std.sys.Stdio, std.sys.Threads, std.os.Libc, std.sys.SleepSys } fails { AppError } {
     let opts: csv.Options = csv.Options {
         delimiter: conv.delimiter,
         quote: conv.quote,
@@ -176,8 +176,22 @@ priv fn pipeline_body(mut sink: OutSink, data: [u8], path: str, conv: ConvOpts) 
     let chunks_used: u64 = 0u64
     let threads_used: u64 = 1u64
     if ncols > 0u64 {
-        let spans: Vec<ChunkSpan> = plan_chunks(data, data_at, data_line, opts, conv.row_group_size)?
-        if spans.len() > 0u64 {
+        // Incremental scanner: chunk spans are indexed on demand, never as a full-file prepass.
+        let idx_opts: csv.Options = csv.Options {
+            delimiter: opts.delimiter,
+            quote: opts.quote,
+            strict_quotes: opts.strict_quotes,
+            max_field_bytes: opts.max_field_bytes,
+            max_fields_per_row: opts.max_fields_per_row,
+            track_lines: false,
+        }
+        let scanner: SpanScanner = SpanScanner.new(data_at, idx_opts, conv.row_group_size)
+        let first_res: Result<Option<ChunkSpan>, csv.Error> = scanner.next_span(data)
+        let first: Option<ChunkSpan> = match first_res {
+            .Ok(o) => o,
+            .Err(e) => fail AppError.Csv { e },
+        }
+        if first is .Some(fs) {
             // Dictionary batches precede every record batch that references them.
             if has_dict_cols {
                 for c in 0u64..ncols {
@@ -196,31 +210,31 @@ priv fn pipeline_body(mut sink: OutSink, data: [u8], path: str, conv: ConvOpts) 
                 row_group_size: conv.row_group_size,
                 codec: conv.codec,
             }
-            let nchunks: u64 = spans.len()
-            let max_chunk: u64 = max_chunk_bytes(spans)
             let threads_req: u64 = conv.threads
-            if nchunks > 1u64 && threads_req != 1u64 {
+            let force_serial: bool = threads_req == 1u64 || scanner.is_done()
+            let concurrency: u64 = if force_serial { 1u64 } else {
                 let want: u64 = if threads_req == 0u64 { auto_threads() } else { threads_req }
-                let concurrency: u64 = min_u64(min_u64(want, nchunks), 32u64)
-                // Chunks per for_n_bounded call: bounded by the memory budget because a wave's
-                // results are all alive until the wave joins; `for_n_bounded` itself claims
-                // chunk indices dynamically across the workers.
-                let wave_jobs: u64 = min_u64(budget_chunks(conv.memory_budget, max_chunk), nchunks)
-                if concurrency >= 2u64 {
-                    let o: (u64, u64, u64) = run_parallel(mut sink, mut stream, path, spans, data, names, kinds, conv.null_markers, dicts, cfg, wave_jobs, concurrency)?
-                    rows = o.0
-                    batches = o.1
-                    chunks_used = o.2
-                    threads_used = concurrency
-                } else {
-                    let o: (u64, u64, u64) = run_serial(mut sink, mut stream, spans, data, names, kinds, conv.null_markers, dicts, cfg)?
-                    rows = o.0
-                    batches = o.1
-                    chunks_used = o.2
-                    threads_used = 1u64
-                }
+                // Estimate how many chunks the remaining bytes hold from the first chunk's
+                // width so tiny multi-chunk files do not spawn idle workers.
+                let avg: u64 = if fs.end > fs.start { fs.end - fs.start } else { data.len() }
+                let rem: u64 = if data.len() > fs.end { data.len() - fs.end } else { 0u64 }
+                let est_chunks: u64 = 1u64 + (rem + avg - 1u64) / avg
+                min_u64(min_u64(want, 32u64), est_chunks)
+            }
+            if concurrency >= 2u64 {
+                let seed: Vec<ChunkSpan> = [fs]
+                let ps: PoolStats = run_pool(
+                    mut sink, mut stream, path, data, names, kinds, conv.null_markers, dicts, cfg,
+                    mut scanner, seed, concurrency, conv.memory_budget,
+                )?
+                rows = ps.rows
+                batches = ps.batches
+                chunks_used = ps.chunks
+                threads_used = ps.threads
             } else {
-                let o: (u64, u64, u64) = run_serial(mut sink, mut stream, spans, data, names, kinds, conv.null_markers, dicts, cfg)?
+                let o: (u64, u64, u64) = run_serial(
+                    mut sink, mut stream, mut scanner, fs, data, names, kinds, conv.null_markers, dicts, cfg,
+                )?
                 rows = o.0
                 batches = o.1
                 chunks_used = o.2
@@ -247,10 +261,13 @@ priv fn pipeline_body(mut sink: OutSink, data: [u8], path: str, conv: ConvOpts) 
 }
 
 /// Process every chunk on the calling thread, in order, writing each message as it is built.
+/// Spans come from the same incremental [[SpanScanner]] the parallel path uses, and the
+/// builder set is reused across chunks.
 priv fn run_serial(
     mut sink: OutSink,
     mut stream: IpcStream,
-    spans: Vec<ChunkSpan>,
+    mut scanner: SpanScanner,
+    first: ChunkSpan,
     data: [u8],
     names: Vec<str>,
     kinds: Vec<ColType>,
@@ -261,131 +278,15 @@ priv fn run_serial(
     let rows: u64 = 0u64
     let batches: u64 = 0u64
     let chunks_used: u64 = 0u64
-    for sp in spans {
-        let r: Result<ChunkPayload, ChunkFail> = process_chunk(sp, data, kinds, markers, dicts, cfg)
-        match r {
-            .Ok(p) => {
-                if p.rows > 0u64 {
-                    stream.add_chunk(mut sink, p.bytes.view_of(), p.meta_len, p.body_len)?
-                    rows += p.rows
-                    batches += 1u64
-                    chunks_used += 1u64
-                }
-            }
-            .Err(f) => fail translate_fail(f, sp, data, rows, names)
-        }
-    }
-    (rows, batches, chunks_used)
-}
-
-/// One dedicated thread's work: a contiguous range of chunks plus read-only inputs.
-/// The thread maps the input file itself (read-only, same bytes) and converts its chunks.
-struct WorkerArg {
-    priv path: str
-    priv kinds: Vec<ColType>
-    priv markers: Vec<str>
-    priv dicts: Vec<DictTable>
-    priv cfg: ChunkCfg
-    priv spans: Vec<ChunkSpan>
-}
-
-/// Results of one dedicated thread, in the order of its spans.
-struct WorkerOut {
-    priv results: Vec<Result<ChunkPayload, ChunkFail>>
-}
-
-/// Dedicated-thread entry point (no captured state: everything arrives in `a`).
-fn thread_worker(move a: WorkerArg) -> WorkerOut needs { std.sys.Fs } {
-    let m: std.ReadMap = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(a.path)) catch {
-        e => {
-            let failed: Vec<Result<ChunkPayload, ChunkFail>> = Vec.with_capacity(1u64)
-            if a.spans.len() > 0u64 {
-                failed.push(.Err(ChunkFail.Io { kind: e.kind }))
-            }
-            return WorkerOut { results: failed }
-        }
-    }
-    let data: [u8] = m.view_of()
-    let results: Vec<Result<ChunkPayload, ChunkFail>> = Vec.with_capacity(a.spans.len())
-    for sp in a.spans {
-        results.push(process_chunk(sp, data, a.kinds, a.markers, a.dicts, a.cfg))
-    }
-    let _ = close_map_quiet(move m)
-    WorkerOut { results }
-}
-
-/// Process chunks in waves with dedicated threads: at most `wave_jobs` chunks per wave
-/// split over at most `concurrency` threads. A wave is fully joined before its results are
-/// written in input order, so the byte layout never depends on thread count or timing.
-priv fn run_parallel(
-    mut sink: OutSink,
-    mut stream: IpcStream,
-    path: str,
-    spans: Vec<ChunkSpan>,
-    data: [u8],
-    names: Vec<str>,
-    kinds: Vec<ColType>,
-    markers: Vec<str>,
-    dicts: Vec<DictTable>,
-    cfg: ChunkCfg,
-    wave_jobs: u64,
-    concurrency: u64,
-) -> (u64, u64, u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Threads } fails { AppError } {
-    let rows: u64 = 0u64
-    let batches: u64 = 0u64
-    let chunks_used: u64 = 0u64
-    let nchunks: u64 = spans.len()
-    let base: u64 = 0u64
-    while base < nchunks {
-        let wlen: u64 = min_u64(wave_jobs, nchunks - base)
-        let nthreads: u64 = min_u64(concurrency, wlen)
-        let threads: Vec<std.sys.Thread<WorkerOut>> = Vec.with_capacity(nthreads)
-        let spawned_ok: bool = true
-        let spawn_err: std.sys.IoError = std.sys.IoError { kind: .Other { code: 0 }, path: "" }
-        let t: u64 = 0u64
-        while t < nthreads {
-            let lo: u64 = wlen * t / nthreads
-            let hi: u64 = wlen * (t + 1u64) / nthreads
-            let part: Vec<ChunkSpan> = Vec.with_capacity(hi - lo)
-            let k: u64 = lo
-            while k < hi {
-                part.push(spans[base + k])
-                k += 1u64
-            }
-            let arg: WorkerArg = WorkerArg {
-                path: path.clone(),
-                kinds: kinds.clone(),
-                markers: markers.clone(),
-                dicts: dicts.clone(),
-                cfg,
-                spans: move part,
-            }
-            let stack: u64 = 1_048_576u64
-            let opts: std.sys.Thread.Options = std.sys.Thread.Options { stack_bytes: .Some(stack) }
-            let sp: Result<std.sys.Thread<WorkerOut>, std.sys.Thread.SpawnError<WorkerArg>> = std.sys.Thread.spawn(move arg, opts, thread_worker)
-            match sp {
-                .Ok(th) => threads.push(th)
-                .Err(se) => {
-                    spawn_err = se.error
-                    spawned_ok = false
-                    break
-                }
-            }
-            t += 1u64
-        }
-        // Join every started thread before reporting a spawn failure (handles are linear).
-        let outs: Vec<WorkerOut> = Vec.with_capacity(threads.len())
-        for th in move threads {
-            outs.push(std.sys.Thread.join(move th))
-        }
-        if !spawned_ok {
-            fail AppError.Io { e: spawn_err }
-        }
-        let k: u64 = 0u64
-        for wo in move outs {
-            for r in move wo.results {
-                let sp: ChunkSpan = spans[base + k]
-                k += 1u64
+    let builders: Vec<ColBuild> = reusable_builders(kinds.view_of(), cfg.row_group_size, first.end - first.start, dicts.view_of())
+    let cur: Option<ChunkSpan> = .Some(first)
+    let go: bool = true
+    while go {
+        match cur {
+            .None => { go = false }
+            .Some(sp) => {
+                let chunk: [u8] = data[sp.start..sp.end]
+                let r: Result<ChunkPayload, ChunkFail> = convert_chunk_reuse(mut builders, chunk, markers.view_of(), cfg)
                 match r {
                     .Ok(p) => {
                         if p.rows > 0u64 {
@@ -395,11 +296,15 @@ priv fn run_parallel(
                             chunks_used += 1u64
                         }
                     }
-                    .Err(f) => fail translate_fail(f, sp, data, rows, names)
+                    .Err(f) => fail translate_fail(f, sp, data, rows, names),
+                }
+                let next_res: Result<Option<ChunkSpan>, csv.Error> = scanner.next_span(data)
+                match next_res {
+                    .Ok(o) => { cur = o }
+                    .Err(e) => fail AppError.Csv { e },
                 }
             }
         }
-        base += wlen
     }
     (rows, batches, chunks_used)
 }
@@ -410,62 +315,6 @@ priv fn any_dict(kinds: [ColType]) -> bool {
         if k is .Dictionary { return true }
     }
     false
-}
-
-/// Cut the data region into chunk byte ranges at every `stride`-th record.
-/// `stride` is `--row-group-size`, so one chunk yields exactly one Arrow record batch.
-priv fn plan_chunks(
-    data: [u8],
-    data_at: u64,
-    data_line: u64,
-    opts: csv.Options,
-    stride: u64,
-) -> Vec<ChunkSpan> fails { AppError } {
-    if data_at >= data.len || stride == 0u64 {
-        return []
-    }
-    // The index pass only needs record boundaries; skip routine line counting.
-    let idx_opts: csv.Options = csv.Options {
-        delimiter: opts.delimiter,
-        quote: opts.quote,
-        strict_quotes: opts.strict_quotes,
-        max_field_bytes: opts.max_field_bytes,
-        max_fields_per_row: opts.max_fields_per_row,
-        track_lines: false,
-    }
-    let offs: Vec<u64> = []
-    let cr: csv.CountResult = csv.index_rows_prefix(data, data_at, data_line, idx_opts, true, stride, 0u64, 0u64, mut offs) catch {
-        e => fail AppError.Csv { e }
-    }
-    let spans: Vec<ChunkSpan> = Vec.with_capacity(offs.len())
-    for i in 0u64..offs.len() {
-        let start: u64 = offs[i]
-        let end: u64 = if i + 1u64 < offs.len() { offs[i + 1u64] } else { data.len() }
-        spans.push(ChunkSpan { start, end })
-    }
-    let _ = cr
-    spans
-}
-
-/// Bytes in the largest chunk of `spans`.
-priv fn max_chunk_bytes(spans: Vec<ChunkSpan>) -> u64 {
-    let m: u64 = 0u64
-    for sp in spans {
-        let len: u64 = sp.end - sp.start
-        if len > m { m = len }
-    }
-    m
-}
-
-/// How many chunk results may be alive at once under the working-memory budget. Each
-/// in-flight chunk is estimated at 1 MiB fixed overhead plus 4× its input bytes (column
-/// builders, serialized IPC message, and alignment slack for columns whose binary form is
-/// wider than their CSV text).
-pub fn budget_chunks(budget: u64, max_chunk_bytes: u64) -> u64 {
-    let quad: u64 = max_chunk_bytes.checked_mul(4u64) catch { std.Overflow { .. } => u64.MAX }
-    let est: u64 = quad.checked_add(1_048_576u64) catch { std.Overflow { .. } => u64.MAX }
-    let n: u64 = budget / est
-    if n < 1u64 { 1u64 } else if n > 1024u64 { 1024u64 } else { n }
 }
 
 /// Effective thread count for the automatic setting: online CPUs, capped at 32.

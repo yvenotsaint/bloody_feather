@@ -1,7 +1,7 @@
 namespace bloody_feather
 
 /// Program version, mirrored in package.blood.
-pub const VERSION: str = "0.6.0"
+pub const VERSION: str = "0.7.0"
 
 /// Parsed command-line options for one conversion run.
 pub struct Cli {

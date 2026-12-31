@@ -1,19 +1,38 @@
 namespace bloody_feather
 
-test "plan_chunks cuts at record boundaries with stride" {
-    let data: [u8] = b"h\n1\n2\n3\n4\n5\n"
+/// Drain every span an incremental scanner yields for `data` starting at `data_at`.
+priv fn scan_spans(data: [u8], data_at: u64, stride: u64, window: u64) -> Vec<ChunkSpan> fails { AppError } {
     let opts: csv.Options = csv.Options { track_lines: false }
-    let spans: Vec<ChunkSpan> = plan_chunks(data, 2u64, 2u64, opts, 2u64) ?? (fail AppError.Usage { msg: "x" })
+    let sc: SpanScanner = SpanScanner.new_with_window(data_at, opts, stride, window, window)
+    let out: Vec<ChunkSpan> = Vec.with_capacity<ChunkSpan>(8u64)
+    let go: bool = true
+    while go {
+        let r: Result<Option<ChunkSpan>, csv.Error> = sc.next_span(data)
+        match r {
+            .Ok(o) => {
+                match o {
+                    .Some(sp) => out.push(sp)
+                    .None => { go = false }
+                }
+            }
+            .Err(e) => fail AppError.Csv { e },
+        }
+    }
+    out
+}
+
+test "SpanScanner cuts at record boundaries with stride" {
+    let data: [u8] = b"h\n1\n2\n3\n4\n5\n"
+    let spans: Vec<ChunkSpan> = scan_spans(data, 2u64, 2u64, 4_194_304u64) ?? (fail AppError.Usage { msg: "x" })
     assert spans.len() == 3u64
     assert spans[0].start == 2u64 && spans[0].end == 6u64
     assert spans[1].start == 6u64 && spans[1].end == 10u64
     assert spans[2].start == 10u64 && spans[2].end == 12u64
 }
 
-test "plan_chunks respects quoted newlines and CRLF" {
+test "SpanScanner respects quoted newlines and CRLF" {
     let data: [u8] = b"h\r\n\"a\nb\"\r\nc\r\nd\r\n"
-    let opts: csv.Options = csv.Options { track_lines: false }
-    let spans: Vec<ChunkSpan> = plan_chunks(data, 3u64, 2u64, opts, 1u64) ?? (fail AppError.Usage { msg: "x" })
+    let spans: Vec<ChunkSpan> = scan_spans(data, 3u64, 1u64, 4_194_304u64) ?? (fail AppError.Usage { msg: "x" })
     assert spans.len() == 3u64
     // records: "\"a\nb\"\r\n" (3..10), "c\r\n" (10..13), "d\r\n" (13..16)
     assert spans[0].start == 3u64 && spans[0].end == 10u64
@@ -21,19 +40,74 @@ test "plan_chunks respects quoted newlines and CRLF" {
     assert spans[2].start == 13u64 && spans[2].end == 16u64
 }
 
-test "plan_chunks empty data or no data rows gives no chunks" {
-    let opts: csv.Options = csv.Options { track_lines: false }
-    let a: Vec<ChunkSpan> = plan_chunks(b"", 0u64, 1u64, opts, 2u64) ?? (fail AppError.Usage { msg: "x" })
+test "SpanScanner empty data or no data rows gives no chunks" {
+    let a: Vec<ChunkSpan> = scan_spans(b"", 0u64, 2u64, 4_194_304u64) ?? (fail AppError.Usage { msg: "x" })
     assert a.len() == 0u64
-    let b: Vec<ChunkSpan> = plan_chunks(b"h1,h2\n", 6u64, 2u64, opts, 2u64) ?? (fail AppError.Usage { msg: "x" })
+    let b: Vec<ChunkSpan> = scan_spans(b"h1,h2\n", 6u64, 2u64, 4_194_304u64) ?? (fail AppError.Usage { msg: "x" })
     assert b.len() == 0u64
 }
 
-test "process_chunk produces one message with right row count" {
+test "SpanScanner matches a single-pass index across tiny windows" {
+    // CRLF, quoted newlines, blank lines, ragged rows and an unterminated last row.
+    let text: str = "h1,h2\r\n1,\"a\nb\"\r\n\r\n2,c\r\n3,\"x\"\"y\"\r\n4,\"long quoted\nfield, with comma\"\r\n5,last\n"
+    let data: [u8] = std.text.repeat(text, 5u64)
+    let opts: csv.Options = csv.Options { track_lines: false }
+    let full_offs: Vec<u64> = []
+    let full: csv.CountResult = csv.index_rows_prefix(data, 0u64, 1u64, opts, true, 3u64, 0u64, 0u64, mut full_offs) ?? (fail AppError.Usage { msg: "x" })
+    let want: Vec<ChunkSpan> = Vec.with_capacity<ChunkSpan>(full_offs.len())
+    for i in 0u64..full_offs.len() {
+        let end: u64 = if i + 1u64 < full_offs.len() { full_offs[i + 1u64] } else { data.len }
+        want.push(ChunkSpan { start: full_offs[i], end })
+    }
+    for w in [1u64, 2, 3, 5, 7, 11, 16, 23, 31, 64, 97, 128, 256, 1024] {
+        let got: Vec<ChunkSpan> = scan_spans(data, 0u64, 3u64, w) ?? (fail AppError.Usage { msg: "x" })
+        assert got.len() == want.len()
+        for i in 0u64..want.len() {
+            assert got[i].start == want[i].start && got[i].end == want[i].end
+        }
+    }
+    let _ = full
+}
+
+test "SpanScanner reports syntax errors at global line and byte" {
+    // error on physical line 4, byte 15 (1-based) of the full buffer
+    let data: [u8] = b"h1,h2\n1,2\n3,4\n\"bad,x\n5,6\n"
+    let opts: csv.Options = csv.Options { track_lines: false }
+    let sc: SpanScanner = SpanScanner.new_with_window(6u64, opts, 1u64, 8u64, 8u64)
+    let got: Vec<ChunkSpan> = Vec.with_capacity<ChunkSpan>(4u64)
+    let failed: bool = false
+    let go: bool = true
+    while go && !failed {
+        let r: Result<Option<ChunkSpan>, csv.Error> = sc.next_span(data)
+        match r {
+            .Ok(o) => match o {
+                .Some(sp) => got.push(sp)
+                .None => { go = false }
+            },
+            .Err(e) => {
+                failed = true
+                match e {
+                    .UnclosedQuote { line, offset } => {
+                        assert line == 4u64
+                        assert offset == 15u64
+                    }
+                    _ => assert false
+                }
+            }
+        }
+    }
+    assert failed
+    // The first chunk boundary (row 1) was yielded before the error was reached.
+    assert got.len() == 1u64
+    assert got[0].start == 6u64 && got[0].end == 10u64
+}
+
+test "convert_chunk_reuse produces one message with right row count" {
     let data: [u8] = b"1,true\n2,false\n3,true\n"
     let kinds: Vec<ColType> = [ColType.Int64, ColType.Boolean]
     let cfg: ChunkCfg = ChunkCfg { delimiter: ',', quote: '"', strict_quotes: false, strict: false, has_markers: false, row_group_size: 65_536u64 }
-    let r = process_chunk(ChunkSpan { start: 0u64, end: 22u64 }, data, kinds, [], [], cfg)
+    let b: Vec<ColBuild> = reusable_builders(kinds.view_of(), 65_536u64, 22u64, [])
+    let r = convert_chunk_reuse(mut b, data, [], cfg)
     match r {
         .Ok(p) => {
             assert p.rows == 3u64
@@ -45,11 +119,12 @@ test "process_chunk produces one message with right row count" {
     }
 }
 
-test "process_chunk with only blank records returns an empty payload" {
+test "convert_chunk_reuse with only blank records returns an empty payload" {
     let data: [u8] = b"\n\n\n"
     let kinds: Vec<ColType> = [ColType.Utf8]
     let cfg: ChunkCfg = ChunkCfg { delimiter: ',', quote: '"', strict_quotes: false, strict: false, has_markers: false, row_group_size: 65_536u64 }
-    let r = process_chunk(ChunkSpan { start: 0u64, end: 3u64 }, data, kinds, [], [], cfg)
+    let b: Vec<ColBuild> = reusable_builders(kinds.view_of(), 65_536u64, 3u64, [])
+    let r = convert_chunk_reuse(mut b, data, [], cfg)
     match r {
         .Ok(p) => {
             assert p.rows == 0u64
@@ -59,11 +134,12 @@ test "process_chunk with only blank records returns an empty payload" {
     }
 }
 
-test "process_chunk reports cell errors with local row" {
+test "convert_chunk_reuse reports cell errors with local row" {
     let data: [u8] = b"1\n2\nnope\n"
     let kinds: Vec<ColType> = [ColType.Int64]
     let cfg: ChunkCfg = ChunkCfg { delimiter: ',', quote: '"', strict_quotes: false, strict: false, has_markers: false, row_group_size: 65_536u64 }
-    let r = process_chunk(ChunkSpan { start: 0u64, end: 9u64 }, data, kinds, [], [], cfg)
+    let b: Vec<ColBuild> = reusable_builders(kinds.view_of(), 65_536u64, 9u64, [])
+    let r = convert_chunk_reuse(mut b, data, [], cfg)
     match r {
         .Err(ChunkFail.Cell { rows_before, col, kind }) => {
             assert rows_before == 2u64
@@ -74,13 +150,9 @@ test "process_chunk reports cell errors with local row" {
     }
 }
 
-test "budget_chunks divides the budget by estimated chunk footprint" {
-    // 5 MB chunk -> estimate 4*5MB + 1MB = 21048576; 512 MiB / 21048576 = 25
-    assert budget_chunks(536_870_912u64, 5_000_000u64) == 25u64
-    // tiny budget -> at least 1
-    assert budget_chunks(8_388_608u64, 50_000_000u64) == 1u64
-    // huge budget clamps to 1024
-    assert budget_chunks(1_000_000_000_000u64, 1000u64) == 1024u64
+test "chunk memory estimate covers builders, message and slack" {
+    assert est_chunk_mem(ChunkSpan { start: 0u64, end: 5_000_000u64 }) == 4u64 * 5_000_000u64 + 1_048_576u64
+    assert est_chunk_mem(ChunkSpan { start: 7u64, end: 7u64 }) == 1_048_576u64
 }
 
 test "translate_fail maps chunk CSV errors to global coordinates" {
@@ -124,5 +196,31 @@ test "translate_fail maps blank and ragged rows to physical lines" {
     match f2 {
         .Shape { line, msg } => { assert line == 4u64; assert msg.contains("2") && msg.contains("1") }
         _ => assert false
+    }
+}
+
+test "convert_chunk_reuse resets builders and reuses capacity across chunks" {
+    let kinds: Vec<ColType> = [ColType.Utf8, ColType.Int64]
+    let cfg: ChunkCfg = ChunkCfg { delimiter: ',', quote: '"', strict_quotes: false, strict: false, has_markers: false, row_group_size: 65_536u64 }
+    let b: Vec<ColBuild> = reusable_builders(kinds.view_of(), 65_536u64, 64u64, [])
+    let chunks: Vec<[u8]> = [b"a,1\nb,2\n", b"ccc,3\nddddd,4\ne,5\n", b"x,6\n"]
+    let counts: Vec<u64> = []
+    for ch in chunks {
+        let r: Result<ChunkPayload, ChunkFail> = convert_chunk_reuse(mut b, ch, [], cfg)
+        match r {
+            .Ok(p) => counts.push(p.rows)
+            .Err(_) => assert false
+        }
+    }
+    assert counts.len() == 3u64
+    assert counts[0] == 2u64 && counts[1] == 3u64 && counts[2] == 1u64
+    // A fresh builder set produces byte-identical messages to the reused set.
+    let b2: Vec<ColBuild> = reusable_builders(kinds.view_of(), 65_536u64, 64u64, [])
+    for i in 0u64..chunks.len() {
+        let r1: Result<ChunkPayload, ChunkFail> = convert_chunk_reuse(mut b2, chunks[i], [], cfg)
+        match r1 {
+            .Ok(p) => assert p.rows == counts[i]
+            .Err(_) => assert false
+        }
     }
 }

@@ -191,72 +191,66 @@ exists and avoids a second pass to prove non-null). No `--non-null` in v1.
 └──────────────┬────────────────┘
                │
 ┌──────────────▼────────────────┐
-│ Row index (SIMD)              │  csv.index_rows_prefix(stride=chunk_rows)
-│                               │  one popcount pass → chunk byte offsets + row count
+│ SpanScanner (SIMD, on demand) │  csv.index_rows_prefix over bounded windows
+│                               │  yields ChunkSpan objects as workers need them
 └──────────────┬────────────────┘
-               │ chunk boundaries
+               │ chunk boundaries (no full-file prepass)
 ┌──────────────▼────────────────┐
-│ Workers (range-parallel)      │  N chunks per wave, bounded by --threads & budget
-│  chunk → records → builders   │  csv.Cursor + FieldSpan; one worker per chunk
-│  → Vec<RecordBatch>           │  PrimitiveBuilder / BooleanBuilder / Utf8 buffers
+│ Persistent worker pool        │  --threads workers spawned once, reuse builders
+│  pread chunk → RowSink        │  csv.scan_rows → ColBuild (take/adopt buffers)
+│  → serialized IPC message     │  → result ring (bounded, out-of-order slots)
 └──────────────┬────────────────┘
-               │ batches in chunk order (wave joined before next)
+               │ notify channel; results in input index order
 ┌──────────────▼────────────────┐
-│ Streaming IPC file writer     │  schema msg once, one RecordBatch msg per batch
-│ (arrow IPC message primitives)│  record-block table kept in RAM (24 B/batch);
-│                               │  EOS + footer assembled at finish
-└──────────────┬────────────────┘
-               │ one reusable std.bytes.Bytes per message
-┌──────────────▼────────────────┐
-│ Sequential write-out          │  write_all per message to AtomicFile (1 syscall/batch)
+│ Writer (main thread)          │  drains ready ring slots strictly in index order
+│ IpcStream.add_chunk           │  schema msg once, one RecordBatch msg per chunk
+│                               │  record-block table in RAM (24 B/batch), footer at end
 └──────────────┬────────────────┘
                │
         atomic rename → OUTPUT.feather
 ```
 
-### 4.1 Parallel pipeline (range-parallel, ordered output)
+### 4.1 Pipeline (incremental scan, persistent pool, in-order writer)
 
-The unit of parallel work is a **row range**, not a column. One SIMD pass builds the row index,
-then workers convert disjoint row ranges independently; batches are emitted in row order.
+The unit of parallel work is a **chunk** of at most `--row-group-size` CSV records (one Arrow
+record batch). The main thread is the writer; workers are persistent and never joined per wave.
 
 1. **Sample + plan (main thread).** Read the first `--infer-rows` records via
    `csv.Cursor.next_row` (borrowed `FieldSpan`s, zero copy), infer types, build the `arrow.Schema`
-   and per-column codecs. (`--schema`/`-t` overrides skip inference for those columns.)
-2. **Row index (SIMD, ~10× faster than conversion).** `csv.index_rows_prefix(data, 0, 1, opts,
-   eof=true, stride=chunk_rows, row_base=0, abs_base=0, mut offsets)` appends the byte offset of
-   every `chunk_rows`-th record and returns `CountResult { consumed, rows, line }` (total rows
-   and lines for `--stats`). `chunk_rows = row_group_size × batches_per_chunk` (default
-   `65536 × 4`). The structural scanner handles quoted newlines and CRLF exactly; the quote-free
-   case uses a newline-popcount fast path.
-3. **Chunk conversion (workers).** Chunks are processed in waves of at most `--threads` (bounded by
-   `--memory-budget`). Each worker owns its chunk `[row_off[i], row_off[i+1])`, iterates records
-   through `csv.Cursor` + `FieldSpan`s, and fills per-column `arrow` builders
-   (`PrimitiveBuilder<T>`, `BooleanBuilder`, raw Utf8 offset+data buffers, …), flushing a `RecordBatch` every
-   `row_group_size` rows. The worker returns `Vec<RecordBatch>` for the chunk.
-4. **Ordered write (main thread).** After a wave joins, batches are handed to the streaming IPC
-   writer in ascending chunk order. Because waves are joined before the next wave starts, no
-   cross-wave reordering is possible and every batch knows its exact global offset. With
-   `--threads 1` the wave is a single chunk and the path is fully serial (no `PoolTasks` needed).
-5. **Finalize.** Writer appends EOS, footer, footer length, trailing `ARROW1`; `AtomicFile`
-   commits (atomic rename). On any error the temp file is aborted.
+   and per-column codecs. Dictionary columns are collected in one `csv.scan_rows` pass
+   (`build_dicts`). (`--schema`/`-t` overrides skip inference for those columns.)
+2. **Incremental span scan (main thread, on demand).** `SpanScanner` indexes the data region
+   with `csv.index_rows_prefix` one bounded window at a time (initial 256 KiB, adapts to ~2
+   chunks of observed row width, max 8 MiB; a record wider than the window widens it). Each call
+   returns the next `ChunkSpan`; spans are byte-identical to a single full-file index pass.
+   Conversion starts as soon as the first span exists — there is no whole-file indexing prepass.
+   Syntax errors are reported at global line/byte only after all earlier dispatched chunks have
+   drained, so the first error in file order wins.
+3. **Persistent worker pool.** `run_pool` spawns `min(--threads, 32, estimated chunks)` OS threads
+   once (`std.sys.Thread.spawn`), each opening the input read-only and reading chunks with
+   `pread` into one reusable buffer. Each worker owns a reusable `Vec<ColBuild>` and converts
+   chunks with `convert_chunk_reuse`: `csv.scan_rows` into a `csv.RowSink`, then
+   `ColBuild.take_raw()` moves buffers into the IPC message and `ColBuild.adopt_raw()` returns
+   the same allocations (cleared, capacity kept) for the next chunk. No per-chunk allocation of
+   builders or result vectors in steady state.
+4. **Bounded reorder ring.** Workers publish `(idx, outcome)` into a shared
+   `std.sync.Mutex<ChunkRing>` with `cap = min(2 × threads, 64)` slots indexed by `idx % cap`,
+   then notify the writer through an unbounded `std.sync.Channel`. Dispatch stops when `cap`
+   chunks are in flight or the next chunk's estimated working set (`4 × chunk bytes + 1 MiB`)
+   would exceed `--memory-budget`. There are no wave barriers; a fast worker keeps pulling the
+   next job while slower chunks finish.
+5. **In-order writer (main thread).** The writer takes pending spans from the scanner, dispatches
+   jobs, and drains ring slots strictly in `next_write` order as they become ready, calling
+   `IpcStream.add_chunk` (in-memory result buffers are written straight to the `AtomicFile`).
+   Byte layout therefore depends only on chunk boundaries, never on thread count/timing.
+6. **Teardown and finalize.** On normal completion or the first failing chunk (translated to
+   global coordinates), the writer closes the job channel, joins all workers, releases every
+   linear handle, then appends EOS, footer, footer length and `ARROW1`; `AtomicFile` commits
+   (atomic rename) or aborts on error. With `--threads 1` or a single chunk, `run_serial`
+   converts in order on the calling thread with the same scanner and reusable builders.
 
-Determinism: row ranges, batch sizes, and byte layout depend only on input and options, never on
-`--threads`, so output is byte-identical across thread counts.
-
-API build order inside the writer (all public `arrow` functions, verified against 0.1.0):
-
-| Step | Call |
-|---|---|
-| header | `out.push_bytes(b"ARROW1\0\0")` |
-| schema message | `arrow.write_schema_message(mut out, schema, opts)` |
-| per batch | `arrow.write_batch_dictionaries_with(...)` (no-op when no dict columns) then `arrow.write_record_batch_message(mut out, batch, opts, mut scratch)` → `(meta_len, body_len)`; record `FileBlock { offset, meta_len, body_len }` |
-| EOS | `out.push_u32_le(0xffff_ffff); out.push_u32_le(0)` |
-| footer | `arrow.FbBuilder`: `encode_schema_fb`, `create_struct_vector` for dict/record blocks, `start_table(4)` + `add_i16(0, 4 /* MetadataVersion.V5 */)` + `add_uoffset(1..3)` + `end_table` + `finish(root)` |
-| trailer | `out.push_bytes(footer); out.push_u32_le(footer.len().to_u32()); out.push_bytes(b"ARROW1")` |
-
-`arrow.FileWriter` is the in-memory reference for this layout; the app re-implements the same
-byte sequence with incremental flush so peak memory is one batch, not the whole file. A test asserts
-byte-identical output between the streaming writer and `arrow.FileWriter` on a fixture.
+Determinism: spans, batch sizes and byte layout depend only on input and options, never on
+`--threads`, so output is byte-identical across thread counts (verified `-j 1/2/4/10/16`).
 
 ### 4.2 Zero-copy / allocation rules
 
@@ -650,7 +644,7 @@ Still open relative to the original targets: single-core ≥ 1.5 GB/s and 8-core
 input (needs an ordered streaming writer instead of wave-join). Binary ≤ 400 KiB requires the
 `-Oz` build; `-O3` remains 521 KiB for speed.
 
-### M5 — done (v0.6.0, final)
+### M5 — done (v0.6.0)
 
 Goal: streaming I/O, optional body compression, and final performance/efficiency work validated on
 real MOEX FORTS orderlog data.
@@ -702,3 +696,77 @@ Known gaps left open (honest status vs the original M5 exit criteria):
   RowSink ~43%, dict lookup ~6%, write ~10%).
 - >2 GiB **per-column Utf8** data still fails with a clear exit-4 message (offset limit is
   per batch of 65,536 rows, so multi-GB *files* work; a single column >2 GiB of text does not).
+
+### M6 — done (v0.7.0): true pipeline (incremental scanner, persistent pool, in-order writer)
+
+Replaces the wave-join parallel design (M2) with a continuous producer/pool/writer pipeline:
+
+- **`SpanScanner`** (`src/chunk.blood`): incremental chunk boundary scanner. Calls
+  `csv.index_rows_prefix` on bounded windows (initial 256 KiB, adapts to ~2 chunks of observed
+  row width, max 8 MiB; widens for a record larger than the window) and yields `ChunkSpan`s on
+  demand. No whole-file indexing prepass; the first chunk can be dispatched immediately. Spans
+  are byte-identical to a single full-file pass; syntax errors are reported at global line/byte
+  only after all earlier dispatched chunks have drained, preserving first-error-in-file-order.
+- **Persistent worker pool** (`src/pool.blood`): `min(threads, 32, est. chunks)` OS threads
+  spawned once. Each worker opens the input read-only and reads its chunk with `pread` into one
+  reusable buffer (no per-worker `mmap`, so resident memory no longer multiplies per thread).
+  Builders are created once and reused across chunks: the sink owns a `Vec<ColBuild>`, and
+  `ColBuild.take_raw()` moves each buffer into the IPC message and `ColBuild.adopt_raw()` returns
+  the same allocation (cleared, capacity kept) for the next chunk. `BitBuf`/`NullBits` replace
+  `arrow.BitmapBuilder`/`NullBuilder` inside `ColBuild` so validity and boolean bitmaps can be
+  moved out and adopted back without copying.
+- **Lock-free reorder ring**: workers claim chunk indices with an atomic `fetch_add`, wait on a
+  Release/Acquire `published` counter, and publish `ChunkOutcome` (non-Copy `ChunkPayload` or
+  `ChunkFail`) through a `std.hot` shared box per ring slot (`cap = min(2×threads, 64)`), with an
+  atomic per-slot state (0 empty, 1 ready, 2 error). The writer consumes slots strictly in index
+  order and writes each message straight to the atomic output file. Dispatch stops when `cap`
+  chunks are in flight or the next chunk's estimated working set (`4× chunk bytes + 1 MiB`)
+  would exceed `--memory-budget`; a deferred span is held in a pending slot, never dropped.
+  No channels or mutexes (their blocking runtime cost ~100 KB in `-Oz`); workers spin briefly
+  then sleep via `std.sys.SleepSys.usleep`.
+- **Serial path** (`run_serial`): same `SpanScanner` and a reused builder set, in order on the
+  calling thread; used for `--threads 1` or single-chunk inputs.
+- `src/convert.blood`: `pipeline_body` resolves one seed span, writes dictionary batches if
+  any, then calls `run_pool` or `run_serial`; `plan_chunks`/`max_chunk_bytes`/`budget_chunks`
+  removed.
+
+Measured on macOS arm64 (10 logical CPUs, warm cache) with the `-O3 --lto full --strip-blame`
+build, old (wave-join) → new (true pipeline), interleaved medians:
+
+| Workload | Threads | Old | New | Speedup |
+|---|---|---|---|---|
+| Synthetic 80.6 MB | 1 | 125.9 ms (640 MB/s) | 118.1 ms (683 MB/s) | 1.07× |
+| Synthetic 80.6 MB | 4 | 64.4 ms | 38.6 ms (2.09 GB/s) | 1.67× |
+| Synthetic 80.6 MB | 8 | 50.5 ms | 35.4 ms (2.28 GB/s) | 1.43× |
+| Synthetic 80.6 MB | 10 | 52.1 ms | 38.9 ms (2.07 GB/s) | 1.34× |
+| Orderlog 447 MB | 1 | 1186.7 ms (376 MB/s) | 1169.9 ms (382 MB/s) | 1.01× |
+| Orderlog 447 MB | 4 | 711.3 ms | 585.7 ms (762 MB/s) | 1.21× |
+| Orderlog 447 MB | 8 | 631.4 ms | 535.9 ms (833 MB/s) | 1.18× |
+| Orderlog 447 MB | 10 | 630.5 ms | 520.7 ms (858 MB/s) | 1.21× |
+
+Linux x86-64 (FORGE-D8, Ryzen 9 7950X, 32 threads), interleaved medians:
+
+| Workload | Threads | Old (`-Oz` release asset) | New (`-O3`) | Speedup |
+|---|---|---|---|---|
+| Synthetic 80.6 MB | 1 | 169.0 ms (477 MB/s) | 139.7 ms (577 MB/s) | 1.21× |
+| Synthetic 80.6 MB | 4 | 119.7 ms | 85.9 ms (938 MB/s) | 1.39× |
+| Synthetic 80.6 MB | 16 | 104.7 ms | 100.0 ms (806 MB/s) | 1.05× |
+| Orderlog 447 MB | 1 | 1713 ms (261 MB/s) | 1455 ms (307 MB/s) | 1.18× |
+| Orderlog 447 MB | 8 | 1080 ms | 845 ms (529 MB/s) | 1.28× |
+| Orderlog 447 MB | 16 | 1034 ms | 860 ms (519 MB/s) | 1.20× |
+
+Final release binary sizes (`--opt z --lto full --strip-blame`): macOS 402,758 B (393 KiB),
+Linux 409,496 B (400 KiB, ≤ 400 KiB target). `-O3 --lto full --strip-blame`: 616,213 B macOS /
+654,176 B Linux.
+
+Peak RSS on the 447 MB orderlog with the new pipeline (workers read via `pread`, only the main
+thread maps the whole file): 437 MiB `-j 1`, 467 MiB `-j 2`, 615 MiB `-j 10` (was 702–715 MiB
+at `-j 10` with per-worker `mmap`).
+
+Verification: 83 tests (`blood test`, also `--release`) pass on macOS and Linux; `blood check`
+clean; `blood lint` 0 findings; 34/34 pyarrow 27 checks on Linux for both `-Oz` and `-O3`
+binaries; MOEX orderlog CRU6 2026-07-06 all 10 columns exact against the source Parquet at
+`-j 1/10/16`; output byte-identical to the old pipeline across `--row-group-size` 1, 2, 7,
+100, 65536 and `-j 1..16`; mid-stream type error reports the exact global row at every thread
+count; `--memory-budget 8M` output identical to the default budget; zstd/lz4, stdin/stdout,
+header-only, empty, and single-record-wider-than-window inputs verified.

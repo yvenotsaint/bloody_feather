@@ -10,7 +10,7 @@ priv fn read_back(move kind: ColType, move name: str, move b: ColBuild) -> arrow
     let schema: arrow.Schema = schema_for(names, kinds)
     let stream: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
     let _ = arrow.write_schema_message(mut stream, schema, arrow.IpcWriteOptions {})?
-    let raw: RawCol = b.to_raw()?
+    let raw: RawCol = b.take_raw()?
     let rows: u64 = raw.rows
     let cols: Vec<RawCol> = Vec.with_capacity(1u64)
     cols.push(raw)

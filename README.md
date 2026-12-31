@@ -8,9 +8,10 @@ Python, no JVM.
 
 ## Highlights
 
-- **Fast.** ~0.6 GB/s single-threaded and ~1.5 GB/s on 10 cores on synthetic data; 0.44–0.52 GB/s
-  on real MOEX FORTS orderlog CSVs (multi-threaded), with zero-copy field handling.
-- **Small.** 377 KiB release binary (`-Oz`), ~3.5 ms process startup.
+- **Fast.** ~0.68 GB/s single-threaded and ~2.3 GB/s on 8 cores on synthetic data; up to 0.86 GB/s
+  on real MOEX FORTS orderlog CSVs (multi-threaded), with zero-copy field handling and a
+  persistent worker pool fed by an incremental chunk scanner.
+- **Small.** 393 KiB release binary (`-Oz`), ~3.5 ms process startup.
 - **Typed.** Sampled type inference for `Null`, `Boolean`, `Int64`, `UInt64`, `Float64`,
   `Utf8`/`LargeUtf8`; explicit `Date32`, `Timestamp(unit[, tz])`, `Decimal128(precision, scale)`,
   and `Dictionary<Int32, Utf8>` via `-t`/`--schema`.
@@ -29,11 +30,11 @@ Download from [Releases](https://github.com/yvenotsaint/bloody_feather/releases)
 executable, and run it:
 
 ```sh
-# Linux x86-64 (glibc 2.27+, 389 KiB)
+# Linux x86-64 (glibc 2.27+, 400 KiB)
 chmod +x bloody_feather-linux-x86_64
 ./bloody_feather-linux-x86_64 --version
 
-# macOS arm64 (377 KiB)
+# macOS arm64 (393 KiB)
 chmod +x bloody_feather-macos-arm64
 ./bloody_feather-macos-arm64 --version
 ```
@@ -55,7 +56,7 @@ blood build --release --opt z --lto full --strip-blame -o bloody_feather
 ./bloody_feather --version
 ```
 
-For maximum speed use `--opt 3` instead of `--opt z` (586 KiB vs 377 KiB, ~1.4× faster single-core).
+For maximum speed use `--opt 3` instead of `--opt z` (602 KiB vs 393 KiB, ~1.6× faster on 8 cores).
 
 ## Quick start
 
@@ -141,55 +142,61 @@ Release build `-Oz --lto full --strip-blame`, warm page cache.
 
 | Workload | Threads | Time | Throughput |
 |---|---|---|---|
-| 80.6 MB synthetic, 1M rows × 10 mixed cols | 1 | 186 ms | 434 MB/s |
-| 80.6 MB synthetic | 16 | 99 ms | 814 MB/s |
-| MOEX orderlog CRU6 447 MB, 6.36M rows × 10 cols | 1 | 1.87 s | 239 MB/s |
-| MOEX orderlog CRU6 447 MB | 32 | 1.00 s | **446 MB/s** |
+| 80.6 MB synthetic, 1M rows × 10 mixed cols | 1 | 172 ms | 468 MB/s |
+| 80.6 MB synthetic | 8 | 90 ms | 897 MB/s |
+| MOEX orderlog CRU6 447 MB, 6.36M rows × 10 cols | 1 | 1.73 s | 257 MB/s |
+| MOEX orderlog CRU6 447 MB | 8 | 0.90 s | **495 MB/s** |
 
 | Metric | Value |
 |---|---|
-| Binary | **389 KiB** |
+| Binary (`-Oz --lto full --strip-blame`) | **400 KiB** |
+| Binary (`-O3 --lto full --strip-blame`) | 639 KiB |
 | Startup (`--version`) | **0.34 ms** |
 | 557 B CSV end-to-end | **0.48 ms** |
 | `--compress zstd` on 447 MB orderlog | 440 MB → **56.4 MB** (7.9×) |
-| RSS, 447 MB orderlog | 437 MB serial / 652 MB at 16 threads |
+| RSS, 447 MB orderlog | 437 MiB serial / 641 MiB at 10 threads |
+
+With the `-O3` build on the same machine: 80.6 MB synthetic 140 ms at 1 thread (577 MB/s) and
+86 ms at 4 threads (938 MB/s); orderlog 1.46 s serial and 0.84 s at 8 threads (529 MB/s).
 
 **macOS arm64** (Apple arm64, 10 logical CPUs):
 
 | Workload | Threads | Time | Throughput |
 |---|---|---|---|
-| 80.6 MB synthetic, 1M rows × 10 mixed cols | 1 | 130 ms | 621 MB/s |
-| 80.6 MB synthetic | 10 | 51 ms | **1,575 MB/s** |
-| MOEX orderlog CRU6 447 MB, 6.36M rows × 10 cols | 10 | 0.98 s | 456 MB/s |
-| MOEX orderlog CRU6 307 MB, 4.37M rows × 10 cols | 10 | 0.59 s | 518 MB/s |
-| 3.1 GB orderlog stress file, 44.6M rows | 10 | 10.1 s | 310 MB/s |
+| 80.6 MB synthetic, 1M rows × 10 mixed cols | 1 | 186 ms | 435 MB/s |
+| 80.6 MB synthetic | 8 | 42 ms | **1,932 MB/s** |
+| MOEX orderlog CRU6 447 MB, 6.36M rows × 10 cols | 1 | 2.01 s | 223 MB/s |
+| MOEX orderlog CRU6 447 MB | 10 | 0.88 s | 506 MB/s |
 
 | Metric | Value |
 |---|---|
-| Binary (`-Oz --lto full --strip-blame`) | **377 KiB** |
-| Binary (`-O3 --lto full --strip-blame`) | 586 KiB |
+| Binary (`-Oz --lto full --strip-blame`) | **393 KiB** |
+| Binary (`-O3 --lto full --strip-blame`) | 602 KiB |
 | Startup (`--version`) | 3.6 ms |
-| 557 B CSV end-to-end | 3.9 ms |
-| 1 MiB CSV end-to-end | 6.7 ms |
+| 557 B CSV end-to-end | 4.2 ms |
 | `--compress zstd` on 447 MB orderlog | 440 MB → **56.4 MB** (7.9×) |
 | `--compress lz4` on 447 MB orderlog | 440 MB → 104.1 MB (4.3×) |
 
-RSS is roughly input size plus working buffers (the input is mmap'd whole): 117 MB serial /
-272 MB at `-j 10` for the 80.6 MB file; 448 MB / 709 MB for the 447 MB orderlog; 1.9 MB for a
-tiny file.
+With the `-O3` build on the same machine: 80.6 MB synthetic 118 ms at 1 thread (683 MB/s),
+35 ms at 8 threads (2,278 MB/s); orderlog 1.17 s serial and 0.52 s at 10 threads (858 MB/s).
+
+RSS: the main thread maps the whole input; workers read their chunks with `pread`, so resident
+memory no longer multiplies per worker: 105 MiB serial / 285 MiB at `-j 10` for the 80.6 MB
+file; 437 MiB serial / 615 MiB at `-j 10` for the 447 MB orderlog; 1.9 MB for a tiny file.
 
 ## Validation
 
-- 80 unit and round-trip tests (`blood test`), `blood check`, `blood lint` (0 findings).
+- 83 unit and round-trip tests (`blood test`), `blood check`, `blood lint` (0 findings).
 - **Real-data oracle**: MOEX FORTS July 2026 orderlog (CRU6, 4 days, 22.3M rows) — every column
   of every day compares **exactly** against the source Parquet (`pyarrow`); output is
   byte-identical across `-j 1` and `-j 10`; stdin/stdout output matches file output.
-- Output verified readable by `pyarrow` 14 for every type, including dictionary columns,
-  zstd/lz4 compressed bodies, header-only files and multi-batch files.
+- Output verified readable by `pyarrow` 14/27 for every type, including dictionary columns,
+  zstd/lz4 compressed bodies, header-only files and multi-batch files (34/34 Linux checks).
 
 ## Limits
 
-- Input is `mmap`'d whole, so RSS tracks file size; there is no bounded-memory file streaming yet.
+- The main thread `mmap`s the input whole (workers read chunks with `pread`), so RSS still
+  tracks input size; there is no bounded-memory file streaming yet.
 - `Utf8` columns are limited to 2 GiB of text per column (per-batch offsets); multi-GB **files**
   work, a single >2 GiB text column does not.
 - Nested Arrow types (`List`, `Struct`, `Map`), `Time32`/`Time64`, `Float16`, and compressed
@@ -202,11 +209,11 @@ tiny file.
 ```sh
 blood check                # typecheck + ownership
 blood lint                 # soundness/style/dead-code lints
-blood test                 # 80 tests
+blood test                 # 83 tests
 blood build --release --opt z --lto full --strip-blame -o bloody_feather
 ```
 
-- `SPEC.md` — full specification and implementation history (M0–M5) with measurements.
+- `SPEC.md` — full specification and implementation history (M0–M6) with measurements.
 - `tools/pgo.sh` — PGO build recipe (`OPT=3` speed or `OPT=z` size).
 - `tools/moex_suite.py` — real-data suite on MOEX orderlog CSVs vs source Parquet.
 

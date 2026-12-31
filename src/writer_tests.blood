@@ -28,7 +28,7 @@ test "raw record-batch message matches arrow.StreamWriter byte-for-byte and read
         b0.push_value(b"a") ?? (fail CellErrKind.NotNull)
         b0.push_null()
         b0.push_value(b"ccc") ?? (fail CellErrKind.NotNull)
-        let raw0: RawCol = b0.to_raw() ?? (fail arrow.Error.InvalidBuffer)
+        let raw0: RawCol = b0.take_raw() ?? (fail arrow.Error.InvalidBuffer)
         let rows0: u64 = raw0.rows
         let rcols0: Vec<RawCol> = [raw0]
         let msg0: MsgBytes = write_record_batch_msg(rcols0.view_of(), rows0, Codec.None)
@@ -36,7 +36,7 @@ test "raw record-batch message matches arrow.StreamWriter byte-for-byte and read
         let b1: ColBuild = ColBuild.new(ColType.Utf8, 4u64, 16u64)
         b1.push_value(b"x") ?? (fail CellErrKind.NotNull)
         b1.push_value(b"yy") ?? (fail CellErrKind.NotNull)
-        let raw1: RawCol = b1.to_raw() ?? (fail arrow.Error.InvalidBuffer)
+        let raw1: RawCol = b1.take_raw() ?? (fail arrow.Error.InvalidBuffer)
         let rows1: u64 = raw1.rows
         let rcols1: Vec<RawCol> = [raw1]
         let msg1: MsgBytes = write_record_batch_msg(rcols1.view_of(), rows1, Codec.None)
@@ -46,13 +46,13 @@ test "raw record-batch message matches arrow.StreamWriter byte-for-byte and read
         ab0.push_value(b"a") ?? (fail CellErrKind.NotNull)
         ab0.push_null()
         ab0.push_value(b"ccc") ?? (fail CellErrKind.NotNull)
-        let a0: arrow.Array = arrow_from_raw(ab0.to_raw() ?? (fail arrow.Error.InvalidBuffer)) ?? (fail arrow.Error.InvalidBuffer)
+        let a0: arrow.Array = arrow_from_raw(ab0.take_raw() ?? (fail arrow.Error.InvalidBuffer)) ?? (fail arrow.Error.InvalidBuffer)
         let cols0: Vec<arrow.Array> = [a0]
         let batch0: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), move cols0) ?? (fail arrow.Error.InvalidBuffer)
         let ab1: ColBuild = ColBuild.new(ColType.Utf8, 4u64, 16u64)
         ab1.push_value(b"x") ?? (fail CellErrKind.NotNull)
         ab1.push_value(b"yy") ?? (fail CellErrKind.NotNull)
-        let a1: arrow.Array = arrow_from_raw(ab1.to_raw() ?? (fail arrow.Error.InvalidBuffer)) ?? (fail arrow.Error.InvalidBuffer)
+        let a1: arrow.Array = arrow_from_raw(ab1.take_raw() ?? (fail arrow.Error.InvalidBuffer)) ?? (fail arrow.Error.InvalidBuffer)
         let cols1: Vec<arrow.Array> = [a1]
         let batch1: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), move cols1) ?? (fail arrow.Error.InvalidBuffer)
         let sw: arrow.StreamWriter = arrow.StreamWriter.new(schema.clone()) ?? (fail arrow.Error.InvalidBuffer)
