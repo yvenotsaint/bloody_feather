@@ -1,0 +1,154 @@
+namespace bloody_feather
+
+/// Where the output bytes go: an atomic staging file (normal path) or stdout (`-`).
+/// Holds a linear `AtomicFile` in one variant, so it is consumed by [[OutSink.commit]]
+/// or [[OutSink.abort]].
+pub enum OutSink {
+    File(std.sys.AtomicFile)
+    Stdout
+}
+
+/// Append `bytes` to the sink. Fails `AppError.Io` on a filesystem write error.
+pub fn OutSink.write_all(mut s: OutSink, bytes: [u8]) needs { std.sys.Fs, std.sys.Stdio } fails { AppError } {
+    match s {
+        .File(af) => { af.write_all(bytes) catch { e => fail AppError.Io { e } } }
+        .Stdout => { std.sys.Stdio.write_out(bytes) catch { e => fail AppError.Io { e } } }
+    }
+}
+
+/// Publish a file sink (atomic rename) or finish a stdout sink.
+pub fn OutSink.commit(move s: OutSink, durable: bool) needs { std.sys.Fs } fails { AppError } {
+    match s {
+        .File(af) => {
+            if durable {
+                af.commit_durable(std.os.SyncMode.Stable) catch { e => fail AppError.Io { e } }
+            } else {
+                af.commit() catch { e => fail AppError.Io { e } }
+            }
+        }
+        .Stdout => {}
+    }
+}
+
+/// Discard a file sink's staging file (stdout has nothing to discard).
+pub fn OutSink.abort(move s: OutSink) needs { std.sys.Fs } {
+    match s {
+        .File(af) => { af.abort() }
+        .Stdout => {}
+    }
+}
+
+/// Arrow IPC File (Feather v2) magic, written at the start and end of the file.
+const ARROW_MAGIC: [u8; 6] = ['A', 'R', 'R', 'O', 'W', '1']
+
+/// Arrow IPC continuation marker before every encapsulated message.
+const IPC_CONTINUATION: u32 = 0xffff_ffffu32
+
+/// Arrow Schema/Footer MetadataVersion.V5 (numeric value 4 on the wire).
+const METADATA_V5: i16 = 4i16
+
+/// Streaming Arrow IPC File writer. Appends each message to a caller-owned reusable
+/// `out` buffer; the caller flushes `out` to the sink between messages.
+///
+/// Byte layout (matches `arrow.FileWriter`, verified by a test):
+///   `ARROW1\0\0` | schema message | record batch messages… | EOS | footer | footer_len | `ARROW1`
+pub struct IpcStream {
+    priv schema: arrow.Schema
+    priv wopts: arrow.IpcWriteOptions
+    priv codec: Codec
+    /// Record-block table: offset(u64), meta_len(u32), padding(0u32), body_len(u64), 24 bytes each.
+    priv blocks: Vec<u8>
+    /// Dictionary-block table (same 24-byte block layout), one per dictionary batch.
+    priv dict_blocks: Vec<u8>
+    /// Bytes already flushed to the sink; message offsets are `pos + out.len()`.
+    priv pos: u64
+}
+
+/// Start a file: emit the magic and schema message into `out`.
+pub fn IpcStream.begin(move schema: arrow.Schema, mut out: std.bytes.Bytes, codec: Codec) -> IpcStream fails { arrow.Error } {
+    out.push_bytes(ARROW_MAGIC)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    let wopts: arrow.IpcWriteOptions = arrow.IpcWriteOptions {}
+    let _ = arrow.write_schema_message(mut out, schema, wopts)?
+    IpcStream {
+        schema: move schema,
+        wopts,
+        codec,
+        blocks: Vec.with_capacity<u8>(192u64),
+        dict_blocks: Vec.with_capacity<u8>(24u64),
+        pos: 0u64,
+    }
+}
+
+/// Append one pre-serialized record-batch message (from a chunk worker), write it to the
+/// sink, and record its file block at the current file offset.
+pub fn IpcStream.add_chunk(
+    mut s: IpcStream,
+    mut sink: OutSink,
+    chunk: [u8],
+    meta_len: u64,
+    body_len: u64,
+) needs { std.sys.Fs, std.sys.Stdio } fails { AppError } {
+    let offset: u64 = s.pos
+    sink.write_all(chunk)?
+    s.blocks.push_u64_le(offset)
+    s.blocks.push_u32_le(meta_len.to_u32())
+    s.blocks.push_u32_le(0u32)
+    s.blocks.push_u64_le(body_len)
+    s.pos += chunk.len()
+}
+
+/// Emit one dictionary batch for `dict_id` with raw value buffers (`offsets`, `data`,
+/// `num_values`), write it to the sink, and record its dictionary file block. Must run
+/// before any record batch that references it.
+pub fn IpcStream.add_dictionary(
+    mut s: IpcStream,
+    mut sink: OutSink,
+    dict_id: i64,
+    move offsets: Vec<u8>,
+    move data: Vec<u8>,
+    num_values: u64,
+) needs { std.sys.Fs, std.sys.Stdio } fails { AppError } {
+    let msg: MsgBytes = write_dictionary_msg(dict_id, move offsets, move data, num_values, s.codec)
+    let offset: u64 = s.pos
+    sink.write_all(msg.bytes.view_of())?
+    s.dict_blocks.push_u64_le(offset)
+    s.dict_blocks.push_u32_le(msg.meta_len.to_u32())
+    s.dict_blocks.push_u32_le(0u32)
+    s.dict_blocks.push_u64_le(msg.body_len)
+    s.pos += msg.bytes.len()
+}
+
+/// Flush `out` to the AtomicFile sink and advance the file position.
+pub fn IpcStream.flush(mut s: IpcStream, mut sink: OutSink, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Stdio } fails { AppError } {
+    sink.write_all(out.view_of())?
+    s.pos += out.len()
+    out.clear()
+}
+
+/// Bytes flushed so far (the file offset of the next message).
+pub fn IpcStream.position(s: IpcStream) -> u64 { s.pos }
+
+/// Append EOS, footer, footer length, and trailing magic to `out`.
+pub fn IpcStream.finish(move s: IpcStream, mut out: std.bytes.Bytes) fails { arrow.Error } {
+    out.push_u32_le(IPC_CONTINUATION)
+    out.push_u32_le(0u32)
+
+    let fb: arrow.FbBuilder = arrow.FbBuilder.with_capacity(512u64)
+    let has_comp: bool = !(s.wopts.compression is .None)
+    let schema_off: u32 = arrow.encode_schema_fb(mut fb, s.schema, has_comp)?
+    let d_vec: u32 = fb.create_struct_vector(s.dict_blocks.view_of(), s.dict_blocks.len() / 24u64, 8u64)
+    let r_vec: u32 = fb.create_struct_vector(s.blocks.view_of(), s.blocks.len() / 24u64, 8u64)
+    fb.start_table(4u64)
+    fb.add_i16(0u64, METADATA_V5)
+    fb.add_uoffset(1u64, schema_off)
+    fb.add_uoffset(2u64, d_vec)
+    fb.add_uoffset(3u64, r_vec)
+    let root: u32 = fb.end_table()
+    let footer_bytes: [u8] = fb.finish(root)
+    if footer_bytes.len() > 2_147_483_647u64 { fail arrow.Error.SizeLimit }
+    out.push_bytes(footer_bytes)
+    out.push_u32_le(footer_bytes.len().to_u32())
+    out.push_bytes(ARROW_MAGIC)
+}

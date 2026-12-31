@@ -1,0 +1,10 @@
+# Blood local store and build artifacts
+.blood/
+*.o
+*.profraw
+*.profdata
+bloody_feather
+bloody_feather-*
+
+# OS
+.DS_Store

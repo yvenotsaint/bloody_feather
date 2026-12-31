@@ -1,0 +1,189 @@
+namespace bloody_feather
+
+/// Frame one builder as an Arrow IPC stream (schema message + record-batch message + EOS)
+/// and decode it back with `arrow.StreamReader`, returning the first record batch.
+priv fn read_back(move kind: ColType, move name: str, move b: ColBuild) -> arrow.RecordBatch fails { arrow.Error } {
+    let kinds: Vec<ColType> = Vec.with_capacity(1u64)
+    kinds.push(move kind)
+    let names: Vec<str> = Vec.with_capacity(1u64)
+    names.push(move name)
+    let schema: arrow.Schema = schema_for(names, kinds)
+    let stream: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+    let _ = arrow.write_schema_message(mut stream, schema, arrow.IpcWriteOptions {})?
+    let raw: RawCol = b.to_raw()?
+    let rows: u64 = raw.rows
+    let cols: Vec<RawCol> = Vec.with_capacity(1u64)
+    cols.push(raw)
+    let msg: MsgBytes = write_record_batch_msg(cols.view_of(), rows, Codec.None)
+    stream.push_bytes(msg.bytes.view_of())
+    stream.push_u32_le(0xffff_ffffu32)
+    stream.push_u32_le(0u32)
+    let sr: arrow.StreamReader = arrow.StreamReader.new(stream.view_of())?
+    let next: Option<arrow.RecordBatch> = sr.next_batch(stream.view_of())?
+    match next {
+        .Some(rb) => rb
+        .None => fail arrow.Error.UnexpectedEof
+    }
+}
+
+test "ColBuild Utf8 handles values, nulls, and empty strings" {
+    let b: ColBuild = ColBuild.new(ColType.Utf8, 8u64, 64u64)
+    b.push_value(b"alpha") ?? (fail CellErrKind.NotNull)
+    b.push_null()
+    b.push_value(b"") ?? (fail CellErrKind.NotNull)
+    b.push_value(b"\xc3\xa9") ?? (fail CellErrKind.NotNull)
+    let rb: arrow.RecordBatch = read_back(ColType.Utf8, "c", move b) ?? (fail arrow.Error.InvalidBuffer)
+    assert rb.num_rows() == 4u64
+    match rb.column(0u64) {
+        .Binary(ba) => {
+            assert ba.len() == 4u64
+            assert ba.bytes_at(0u64) == b"alpha"
+            assert ba.is_valid(1u64) == false
+            assert ba.null_count() == 1u64
+            assert ba.bytes_at(2u64).len() == 0u64
+            assert ba.is_valid(2u64) == true
+            assert ba.bytes_at(3u64) == b"\xc3\xa9"
+        }
+        _ => assert false
+    }
+}
+
+test "ColBuild LargeUtf8 round-trips offsets" {
+    let b: ColBuild = ColBuild.new(ColType.LargeUtf8, 4u64, 32u64)
+    b.push_value(b"xy") ?? (fail CellErrKind.NotNull)
+    b.push_null()
+    b.push_value(b"zzz") ?? (fail CellErrKind.NotNull)
+    let rb: arrow.RecordBatch = read_back(ColType.LargeUtf8, "c", move b) ?? (fail arrow.Error.InvalidBuffer)
+    assert rb.num_rows() == 3u64
+    match rb.column(0u64) {
+        .Binary(ba) => {
+            assert ba.len() == 3u64
+            assert ba.is_large()
+            assert ba.bytes_at(0u64) == b"xy"
+            assert !ba.is_valid(1u64)
+            assert ba.bytes_at(2u64) == b"zzz"
+        }
+        _ => assert false
+    }
+}
+
+test "ColBuild Int64 and UInt64 and Float64 values with nulls" {
+    let ib: ColBuild = ColBuild.new(ColType.Int64, 4u64, 0u64)
+    ib.push_value(b"-42") ?? (fail CellErrKind.NotNull)
+    ib.push_null()
+    ib.push_value(b"7") ?? (fail CellErrKind.NotNull)
+    let irb: arrow.RecordBatch = read_back(ColType.Int64, "i", move ib) ?? (fail arrow.Error.InvalidBuffer)
+    match irb.column(0u64) {
+        .Primitive(p) => {
+            assert p.data_type() is .Int64
+            assert p.len() == 3u64
+            assert p.i64_at(0u64) == -42i64
+            assert !p.is_valid(1u64)
+            assert p.i64_at(2u64) == 7i64
+        }
+        _ => assert false
+    }
+
+    let ub: ColBuild = ColBuild.new(ColType.UInt64, 4u64, 0u64)
+    ub.push_value(b"18446744073709551615") ?? (fail CellErrKind.NotNull)
+    ub.push_value(b"0") ?? (fail CellErrKind.NotNull)
+    let urb: arrow.RecordBatch = read_back(ColType.UInt64, "u", move ub) ?? (fail arrow.Error.InvalidBuffer)
+    match urb.column(0u64) {
+        .Primitive(p) => {
+            assert p.data_type() is .UInt64
+            assert p.u64_at(0u64) == 18446744073709551615u64
+            assert p.u64_at(1u64) == 0u64
+        }
+        _ => assert false
+    }
+
+    let fb: ColBuild = ColBuild.new(ColType.Float64, 4u64, 0u64)
+    fb.push_value(b"1.5") ?? (fail CellErrKind.NotNull)
+    fb.push_value(b"-2.25e1") ?? (fail CellErrKind.NotNull)
+    fb.push_null()
+    let frb: arrow.RecordBatch = read_back(ColType.Float64, "f", move fb) ?? (fail arrow.Error.InvalidBuffer)
+    match frb.column(0u64) {
+        .Primitive(p) => {
+            assert p.data_type() is .Float64
+            assert p.f64_at(0u64) == 1.5f64
+            assert p.f64_at(1u64) == -22.5f64
+            assert !p.is_valid(2u64)
+        }
+        _ => assert false
+    }
+}
+
+test "ColBuild Boolean and Null arrays" {
+    let bb: ColBuild = ColBuild.new(ColType.Boolean, 4u64, 0u64)
+    bb.push_value(b"TRUE") ?? (fail CellErrKind.NotNull)
+    bb.push_value(b"false") ?? (fail CellErrKind.NotNull)
+    bb.push_null()
+    bb.push_value(b"True") ?? (fail CellErrKind.NotNull)
+    let brb: arrow.RecordBatch = read_back(ColType.Boolean, "b", move bb) ?? (fail arrow.Error.InvalidBuffer)
+    match brb.column(0u64) {
+        .Boolean(x) => {
+            assert x.len() == 4u64
+            assert x.value(0u64)
+            assert !x.value(1u64)
+            assert !x.is_valid(2u64)
+            assert x.value(3u64)
+            assert x.null_count() == 1u64
+        }
+        _ => assert false
+    }
+
+    let nb: ColBuild = ColBuild.new(ColType.Null, 3u64, 0u64)
+    nb.push_null()
+    nb.push_null()
+    let nrb: arrow.RecordBatch = read_back(ColType.Null, "n", move nb) ?? (fail arrow.Error.InvalidBuffer)
+    assert nrb.num_rows() == 2u64
+    match nrb.column(0u64) {
+        .Null(x) => assert x.len() == 2u64
+        _ => assert false
+    }
+}
+
+test "ColBuild typed errors mention row and column" {
+    let ib: ColBuild = ColBuild.new(ColType.Int64, 2u64, 0u64)
+    let r = try { ib.push_value(b"abc")?; true } catch { CellErrKind.BadInt64 => false, _ => ? }
+    assert !r
+    let bb: ColBuild = ColBuild.new(ColType.Boolean, 2u64, 0u64)
+    let r2 = try { bb.push_value(b"yes")?; true } catch { CellErrKind.BadBool => false, _ => ? }
+    assert !r2
+    let msg: str = cell_err_message(CellErrKind.BadInt64, 7u64, "amount")
+    assert msg.contains("row 7") && msg.contains("amount") && msg.contains("Int64")
+    let msg2: str = cell_err_message(CellErrKind.BadBool, 2u64, "flag")
+    assert msg2.contains("Boolean")
+    let msg3: str = cell_err_message(CellErrKind.NotNull, 3u64, "nul")
+    assert msg3.contains("Null")
+}
+
+test "unique_names fills empties and dedupes deterministically" {
+    let raw: Vec<str> = ["a", "a", "a_2", "", "b", "a"]
+    let names: Vec<str> = unique_names(raw)
+    assert names.len() == 6u64
+    assert names[0] == "a"
+    assert names[1] == "a_3"
+    assert names[2] == "a_2"
+    assert names[3] == "column_4"
+    assert names[4] == "b"
+    assert names[5] == "a_4"
+}
+
+test "default_names numbers columns from one" {
+    let n = default_names(3u64)
+    assert n.len() == 3u64
+    assert n[0] == "column_1"
+    assert n[2] == "column_3"
+}
+
+test "schema_for has nullable fields with mapped types in order" {
+    let kinds: Vec<ColType> = [ColType.Utf8, ColType.Int64, ColType.Null]
+    let s = schema_for(["x", "y", "z"], kinds)
+    assert s.num_fields() == 3u64
+    assert s.fields[0].name == "x"
+    assert s.fields[0].nullable
+    assert s.fields[0].data_type is .Utf8
+    assert s.fields[1].data_type is .Int64
+    assert s.fields[2].data_type is .Null
+}

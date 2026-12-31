@@ -1,0 +1,690 @@
+namespace bloody_feather
+
+/// Write `csv_text` to a temp file, run convert_file, return the output bytes.
+priv fn convert_text(csv_text: str, conv: ConvOpts, force: bool) -> Result<(std.bytes.Bytes, Stats), AppError> needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Threads, std.os.Libc } {
+    let td = std.r#test.TempDir.with_prefix("c2f") catch { e => return .Err(AppError.Io { e }) }
+    defer std.r#test.TempDir.close_quiet(move td)
+    let inp: str = td.join("in.csv") catch { e => return .Err(AppError.Io { e }) }
+    let outp: str = td.join("out.feather") catch { e => return .Err(AppError.Io { e }) }
+    std.sys.Fs.write(inp, std.bytes.of_str(csv_text)) catch { e => return .Err(AppError.Io { e }) }
+    let r: Result<Stats, AppError> = convert_file(inp, outp, conv, force, false)
+    match r {
+        .Err(e) => .Err(e)
+        .Ok(stats) => {
+            let bytes: std.bytes.Bytes = std.sys.Fs.read_regular_bounded(outp, 16_777_216u64) catch {
+                e => return .Err(AppError.Io { e })
+            }
+            .Ok((bytes, stats))
+        }
+    }
+}
+
+/// Read a Feather file's batch as one string per column cell; nulls become .None.
+priv fn read_cell(mut reader: arrow.FileReader, src: [u8], batch: u64, col: u64, row: u64) -> Option<str> fails { arrow.Error } {
+    let rb: arrow.RecordBatch = reader.read_batch(src, batch)?
+    match rb.column(col) {
+        .Binary(ba) => {
+            if !ba.is_valid(row) { return .None }
+            let bytes: [u8] = ba.bytes_at(row)
+            .Some(std.text.from_utf8_slice(bytes) ?? "<BADUTF8>")
+        }
+        .Primitive(p) => {
+            if !p.is_valid(row) { return .None }
+            if p.data_type() is .Int64 { return .Some("${p.i64_at(row)}") }
+            if p.data_type() is .UInt64 { return .Some("${p.u64_at(row)}") }
+            if p.data_type() is .Float64 { return .Some("${p.f64_at(row)}") }
+            .Some("<OTHER>")
+        }
+        .Boolean(b) => {
+            if !b.is_valid(row) { return .None }
+            .Some(if b.value(row) { "true" } else { "false" })
+        }
+        .Null(_) => .None,
+        _ => .Some("<OTHER>"),
+    }
+}
+
+/// The Arrow type name of a column in a Feather file's schema.
+priv fn col_type_name(reader: arrow.FileReader, col: u64) -> str {
+    let dt = reader.schema().fields[col].data_type
+    match dt {
+        .Null => "Null"
+        .Boolean => "Boolean"
+        .Int64 => "Int64"
+        .UInt64 => "UInt64"
+        .Float64 => "Float64"
+        .Utf8 => "Utf8"
+        .LargeUtf8 => "LargeUtf8"
+        _ => "Other"
+    }
+}
+
+test "basic header + values + null semantics" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let conv: ConvOpts = ConvOpts {}
+        let res = convert_text("name,age,city\n\"Alice\",30,NYC\nBob,25,\"Los Angeles\"\n\"Charlie \"\"C\"\"\",,SF\n", conv, false) catch {
+            e => { assert false; return }
+        }
+        let (bytes, stats) = res
+        assert stats.rows == 3u64
+        assert stats.cols == 3u64
+        assert stats.batches == 1u64
+        let reader = arrow.FileReader.new(bytes.view_of()) catch { e => { assert false; return } }
+        assert reader.num_batches() == 1u64
+        assert reader.schema().num_fields() == 3u64
+        assert reader.schema().fields[0].name == "name"
+        assert reader.schema().fields[2].name == "city"
+        let c00: Option<str> = read_cell(mut reader, bytes.view_of(), 0u64, 0u64, 0u64) ?
+        let c01: Option<str> = read_cell(mut reader, bytes.view_of(), 0u64, 1u64, 0u64) ?
+        let c12: Option<str> = read_cell(mut reader, bytes.view_of(), 0u64, 2u64, 1u64) ?
+        let c20: Option<str> = read_cell(mut reader, bytes.view_of(), 0u64, 0u64, 2u64) ?
+        let c21: Option<str> = read_cell(mut reader, bytes.view_of(), 0u64, 1u64, 2u64) ?
+        let c22: Option<str> = read_cell(mut reader, bytes.view_of(), 0u64, 2u64, 2u64) ?
+        assert c00 is .Some(v) && v == "Alice"
+        assert c01 is .Some(v) && v == "30"
+        assert c12 is .Some(v) && v == "Los Angeles"
+        assert c20 is .Some(v) && v == "Charlie \"C\""
+        assert c21 is .None
+        assert c22 is .Some(v) && v == "SF"
+    }
+}
+
+test "quoted empty string versus unquoted empty null" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let res = convert_text("h1,h2\n\"\",\n", ConvOpts {}, false) catch { e => { assert false; return } }
+        let (bytes, stats) = res
+        assert stats.rows == 1u64
+        let reader = arrow.FileReader.new(bytes.view_of()) catch { e => { assert false; return } }
+        let a = read_cell(mut reader, bytes.view_of(), 0u64, 0u64, 0u64) ?
+        let b = read_cell(mut reader, bytes.view_of(), 0u64, 1u64, 0u64) ?
+        assert a is .Some(v) && v == ""
+        assert b is .None
+    }
+}
+
+test "no-headers names and row count" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let conv: ConvOpts = ConvOpts {}; conv.no_headers = true
+        let res = convert_text("1,2\n3,4\n", conv, false) catch { e => { assert false; return } }
+        let (bytes, stats) = res
+        assert stats.rows == 2u64
+        assert stats.cols == 2u64
+        let reader = arrow.FileReader.new(bytes.view_of()) catch { e => { assert false; return } }
+        assert reader.schema().fields[0].name == "column_1"
+        assert reader.schema().fields[1].name == "column_2"
+    }
+}
+
+test "explicit names keep first row as data" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let conv: ConvOpts = ConvOpts {}; conv.names = ["x", "y"]
+        let res = convert_text("1,2\n3,4\n", conv, false) catch { e => { assert false; return } }
+        let (bytes, stats) = res
+        assert stats.rows == 2u64
+        let reader = arrow.FileReader.new(bytes.view_of()) catch { e => { assert false; return } }
+        assert reader.schema().fields[0].name == "x"
+        let c00 = read_cell(mut reader, bytes.view_of(), 0u64, 0u64, 0u64) ?
+        assert c00 is .Some(v) && v == "1"
+    }
+}
+
+test "empty header names and duplicates are made unique" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let res = convert_text("a,a,,b\n1,2,3,4\n", ConvOpts {}, false) catch { e => { assert false; return } }
+        let (bytes, stats) = res
+        assert stats.cols == 4u64
+        let reader = arrow.FileReader.new(bytes.view_of()) catch { e => { assert false; return } }
+        assert reader.schema().fields[0].name == "a"
+        assert reader.schema().fields[1].name == "a_2"
+        assert reader.schema().fields[2].name == "column_3"
+        assert reader.schema().fields[3].name == "b"
+    }
+}
+
+test "short row pads with nulls; long row is an error" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let conv: ConvOpts = ConvOpts {}
+        let res = convert_text("a,b,c\n1\n", conv, false) catch { e => { assert false; return } }
+        let (bytes, stats) = res
+        assert stats.rows == 1u64
+        let reader = arrow.FileReader.new(bytes.view_of()) catch { e => { assert false; return } }
+        let c0 = read_cell(mut reader, bytes.view_of(), 0u64, 0u64, 0u64) ?
+        let c1 = read_cell(mut reader, bytes.view_of(), 0u64, 1u64, 0u64) ?
+        let c2 = read_cell(mut reader, bytes.view_of(), 0u64, 2u64, 0u64) ?
+        assert c0 is .Some(v) && v == "1"
+        assert c1 is .None
+        assert c2 is .None
+
+        let long_res = convert_text("a,b\n1,2,3\n", conv, false)
+        let long_code: u8 = match long_res {
+            .Ok(_) => 0u8
+            .Err(e) => e.exit_code()
+        }
+        assert long_code == 3u8
+    }
+}
+
+test "blank lines are skipped; strict rejects them and short rows" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let conv: ConvOpts = ConvOpts {}
+        let res = convert_text("a,b\n\n1,2\n\n3,4\n", conv, false) catch { e => { assert false; return } }
+        let (_, stats) = res
+        assert stats.rows == 2u64
+
+        let sc: ConvOpts = ConvOpts {}; sc.strict = true
+        let strict_blank = convert_text("a,b\n\n1,2\n", sc, false)
+        let code1: u8 = match strict_blank { .Ok(_) => 0u8, .Err(e) => e.exit_code() }
+        assert code1 == 3u8
+        let strict_short = convert_text("a,b\n1\n", sc, false)
+        let code2: u8 = match strict_short { .Ok(_) => 0u8, .Err(e) => e.exit_code() }
+        assert code2 == 3u8
+    }
+}
+
+test "quoted newlines CRLF and escaped quotes round-trip" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let res = convert_text("k,v\r\n\"line1\nline2\",\"a\"\"b\"\r\nplain,ok\r\n", ConvOpts {}, false) catch { e => { assert false; return } }
+        let (bytes, stats) = res
+        assert stats.rows == 2u64
+        let reader = arrow.FileReader.new(bytes.view_of()) catch { e => { assert false; return } }
+        let c00 = read_cell(mut reader, bytes.view_of(), 0u64, 0u64, 0u64) ?
+        let c01 = read_cell(mut reader, bytes.view_of(), 0u64, 1u64, 0u64) ?
+        assert c00 is .Some(v) && v == "line1\nline2"
+        assert c01 is .Some(v) && v == "a\"b"
+    }
+}
+
+test "tsv delimiter and BOM handling" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let tsv: ConvOpts = ConvOpts {}; tsv.delimiter = '\t'
+        let res = convert_text("a\tb\n1\t2\n", tsv, false) catch { e => { assert false; return } }
+        let (bytes, stats) = res
+        assert stats.cols == 2u64
+        assert stats.rows == 1u64
+
+        // BOM stripped by default.
+        let res2 = convert_text("\u{feff}col\nv\n", ConvOpts {}, false) catch { e => { assert false; return } }
+        let (bytes2, _) = res2
+        let reader2 = arrow.FileReader.new(bytes2.view_of()) catch { e => { assert false; return } }
+        assert reader2.schema().fields[0].name == "col"
+
+        // Keep BOM: first column name contains the BOM bytes.
+        let kb: ConvOpts = ConvOpts {}; kb.keep_bom = true
+        let res3 = convert_text("\u{feff}col\nv\n", kb, false) catch { e => { assert false; return } }
+        let (bytes3, _) = res3
+        let reader3 = arrow.FileReader.new(bytes3.view_of()) catch { e => { assert false; return } }
+        assert reader3.schema().fields[0].name.len() == 6u64
+    }
+}
+
+test "multi-batch row group size and file integrity" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let conv: ConvOpts = ConvOpts {}; conv.row_group_size = 2u64
+        let res = convert_text("n\n1\n2\n3\n4\n5\n", conv, false) catch { e => { assert false; return } }
+        let (bytes, stats) = res
+        assert stats.rows == 5u64
+        assert stats.batches == 3u64
+        let reader = arrow.FileReader.new(bytes.view_of()) catch { e => { assert false; return } }
+        assert reader.num_batches() == 3u64
+        let rb0 = reader.read_batch(bytes.view_of(), 0u64) catch { e => { assert false; return } }
+        let rb1 = reader.read_batch(bytes.view_of(), 1u64) catch { e => { assert false; return } }
+        let rb2 = reader.read_batch(bytes.view_of(), 2u64) catch { e => { assert false; return } }
+        assert rb0.num_rows() == 2u64
+        assert rb1.num_rows() == 2u64
+        assert rb2.num_rows() == 1u64
+        let last = read_cell(mut reader, bytes.view_of(), 2u64, 0u64, 0u64) ?
+        assert last is .Some(v) && v == "5"
+    }
+}
+
+test "header-only and empty input produce valid zero-row files" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let h = convert_text("a,b\n", ConvOpts {}, false) catch { e => { assert false; return } }
+        let (hb, hs) = h
+        assert hs.rows == 0u64
+        assert hs.batches == 0u64
+        assert hs.cols == 2u64
+        let hr = arrow.FileReader.new(hb.view_of()) catch { e => { assert false; return } }
+        assert hr.num_batches() == 0u64
+        assert hr.schema().num_fields() == 2u64
+
+        let e = convert_text("", ConvOpts {}, false) catch { e => { assert false; return } }
+        let (eb, es) = e
+        assert es.rows == 0u64
+        assert es.cols == 0u64
+        let er = arrow.FileReader.new(eb.view_of()) catch { e => { assert false; return } }
+        assert er.num_batches() == 0u64
+        assert er.schema().num_fields() == 0u64
+    }
+}
+
+test "invalid UTF-8 is rejected as a type error" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("c2f") catch { e => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let inp = td.join("in.csv") catch { e => { assert false; return } }
+        let outp = td.join("out.feather") catch { e => { assert false; return } }
+        let bad: std.bytes.Bytes = std.bytes.Bytes.new()
+        bad.push_bytes(b"a\n")
+        bad.push_byte(0xFFu8)
+        bad.push_byte('\n')
+        std.sys.Fs.write(inp, bad.into_vec()) catch { e => { assert false; return } }
+        let res = convert_file(inp, outp, ConvOpts {}, true, false)
+        let code: u8 = match res { .Ok(_) => 0u8, .Err(e) => e.exit_code() }
+        assert code == 4u8
+    }
+}
+
+test "output exists without force is exit 5; with force overwrites" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("c2f") catch { e => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let inp = td.join("in.csv") catch { e => { assert false; return } }
+        let outp = td.join("out.feather") catch { e => { assert false; return } }
+        std.sys.Fs.write(inp, std.bytes.of_str("a\n1\n")) catch { e => { assert false; return } }
+        let c: ConvOpts = ConvOpts {}
+        let first = convert_file(inp, outp, c, false, false)
+        let c1: u8 = match first { .Ok(_) => 0u8, .Err(e) => e.exit_code() }
+        assert c1 == 0u8
+        let second = convert_file(inp, outp, c, false, false)
+        let c2: u8 = match second { .Ok(_) => 0u8, .Err(e) => e.exit_code() }
+        assert c2 == 5u8
+        let third = convert_file(inp, outp, c, true, false)
+        let c3: u8 = match third { .Ok(_) => 0u8, .Err(e) => e.exit_code() }
+        assert c3 == 0u8
+    }
+}
+
+test "inference types a mixed file and values round-trip" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let csv_text: str = "id,name,score,big,ratio,flag,empty,neg\n1,Alice,1.5,18446744073709551615,3.25,true,,10\n2,Bob,-2,0,1e3,FALSE,,-5\n3,\"Charlie \"\"C\"\"\",3.0,42,0.5,True,,0\n"
+        let res = convert_text(csv_text, ConvOpts {}, false) catch { e => { assert false; return } }
+        let (bytes, stats) = res
+        assert stats.rows == 3u64
+        let reader = arrow.FileReader.new(bytes.view_of()) catch { e => { assert false; return } }
+        assert col_type_name(reader, 0u64) == "Int64"
+        assert col_type_name(reader, 1u64) == "Utf8"
+        assert col_type_name(reader, 2u64) == "Float64"
+        assert col_type_name(reader, 3u64) == "UInt64"
+        assert col_type_name(reader, 4u64) == "Float64"
+        assert col_type_name(reader, 5u64) == "Boolean"
+        assert col_type_name(reader, 6u64) == "Null"
+        assert col_type_name(reader, 7u64) == "Int64"
+        let c00 = read_cell(mut reader, bytes.view_of(), 0u64, 0u64, 0u64)?
+        let c02 = read_cell(mut reader, bytes.view_of(), 0u64, 2u64, 1u64)?
+        let c03 = read_cell(mut reader, bytes.view_of(), 0u64, 3u64, 0u64)?
+        let c05 = read_cell(mut reader, bytes.view_of(), 0u64, 5u64, 1u64)?
+        let c06 = read_cell(mut reader, bytes.view_of(), 0u64, 6u64, 0u64)?
+        let c12 = read_cell(mut reader, bytes.view_of(), 0u64, 1u64, 2u64)?
+        let c17 = read_cell(mut reader, bytes.view_of(), 0u64, 7u64, 1u64)?
+        assert c00 is .Some(v) && v == "1"
+        assert c02 is .Some(v) && v == "-2.0"
+        assert c03 is .Some(v) && v == "18446744073709551615"
+        assert c05 is .Some(v) && v == "false"
+        assert c06 is .None
+        assert c12 is .Some(v) && v == "Charlie \"C\""
+        assert c17 is .Some(v) && v == "-5"
+    }
+}
+
+test "infer-rows 0 makes every column Utf8" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let conv: ConvOpts = ConvOpts {}; conv.infer_rows = 0u64
+        let res = convert_text("a,b,c\n1,true,1.5\n", conv, false) catch { e => { assert false; return } }
+        let (bytes, _) = res
+        let reader = arrow.FileReader.new(bytes.view_of()) catch { e => { assert false; return } }
+        assert col_type_name(reader, 0u64) == "Utf8"
+        assert col_type_name(reader, 1u64) == "Utf8"
+        assert col_type_name(reader, 2u64) == "Utf8"
+    }
+}
+
+test "-t overrides a column type by name and by number" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let conv: ConvOpts = ConvOpts {}
+        let o1: Vec<TypeOverride> = [TypeOverride { col: "id", ty: ColType.Utf8 }]
+        conv.type_overrides = o1
+        let res = convert_text("id,name\n1,Alice\n", conv, false) catch { e => { assert false; return } }
+        let (bytes, _) = res
+        let reader = arrow.FileReader.new(bytes.view_of()) catch { e => { assert false; return } }
+        assert col_type_name(reader, 0u64) == "Utf8"
+        assert col_type_name(reader, 1u64) == "Utf8"
+        let c00 = read_cell(mut reader, bytes.view_of(), 0u64, 0u64, 0u64)?
+        assert c00 is .Some(v) && v == "1"
+
+        let conv2: ConvOpts = ConvOpts {}
+        let o2: Vec<TypeOverride> = [TypeOverride { col: "2", ty: ColType.LargeUtf8 }]
+        conv2.type_overrides = o2
+        let res2 = convert_text("id,name\n1,Alice\n", conv2, false) catch { e => { assert false; return } }
+        let (bytes2, _) = res2
+        let reader2 = arrow.FileReader.new(bytes2.view_of()) catch { e => { assert false; return } }
+        assert col_type_name(reader2, 1u64) == "LargeUtf8"
+    }
+}
+
+test "-t with a wrong value type is exit 4 and names row and column" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let conv: ConvOpts = ConvOpts {}
+        let ovs: Vec<TypeOverride> = [TypeOverride { col: "id", ty: ColType.Int64 }]
+        conv.type_overrides = ovs
+        let r = convert_text("id\n1\nabc\n", conv, false)
+        let msg: str = match r {
+            .Ok(_) => { assert false; "ok" }
+            .Err(e) => {
+                assert e.exit_code() == 4u8
+                e.message()
+            }
+        }
+        assert msg.starts_with("type error:")
+        assert msg.contains("row 2") && msg.contains("id")
+    }
+}
+
+test "inferred column that meets a later non-conforming value fails exit 4" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let conv: ConvOpts = ConvOpts {}; conv.infer_rows = 1u64
+        let r = convert_text("n\n1\nxyz\n", conv, false)
+        let code: u8 = match r { .Ok(_) => 0u8, .Err(e) => e.exit_code() }
+        assert code == 4u8
+    }
+}
+
+test "schema file types override inference and validate column names" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let conv: ConvOpts = ConvOpts {}
+        conv.schema_names = ["id", "name"]
+        conv.schema_kinds = [ColType.UInt64, ColType.Utf8]
+        let res = convert_text("id,name\n1,Alice\n", conv, false) catch { e => { assert false; return } }
+        let (bytes, _) = res
+        let reader = arrow.FileReader.new(bytes.view_of()) catch { e => { assert false; return } }
+        assert col_type_name(reader, 0u64) == "UInt64"
+
+        let conv2: ConvOpts = ConvOpts {}
+        conv2.schema_names = ["nope", "name"]
+        conv2.schema_kinds = [ColType.Int64, ColType.Utf8]
+        let r2 = convert_text("id,name\n1,Alice\n", conv2, false)
+        let code: u8 = match r2 { .Ok(_) => 0u8, .Err(e) => e.exit_code() }
+        assert code == 4u8
+
+        let conv3: ConvOpts = ConvOpts {}
+        conv3.schema_names = ["id"]
+        conv3.schema_kinds = [ColType.Int64]
+        let r3 = convert_text("id,name\n1,Alice\n", conv3, false)
+        let code3: u8 = match r3 { .Ok(_) => 0u8, .Err(e) => e.exit_code() }
+        assert code3 == 4u8
+    }
+}
+
+test "null markers become null in inference and values" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let conv: ConvOpts = ConvOpts {}
+        let mk: Vec<str> = ["NA", "null"]
+        conv.null_markers = mk
+        let res = convert_text("n,s\n1,NA\n2,null\n3,ok\n", conv, false) catch { e => { assert false; return } }
+        let (bytes, _) = res
+        let reader = arrow.FileReader.new(bytes.view_of()) catch { e => { assert false; return } }
+        assert col_type_name(reader, 0u64) == "Int64"
+        let c01 = read_cell(mut reader, bytes.view_of(), 0u64, 1u64, 0u64)?
+        let c02 = read_cell(mut reader, bytes.view_of(), 0u64, 1u64, 2u64)?
+        assert c01 is .None
+        assert c02 is .Some(v) && v == "ok"
+    }
+}
+
+test "typed multi-batch file reads back with right values per batch" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let conv: ConvOpts = ConvOpts {}; conv.row_group_size = 2u64
+        let res = convert_text("a,b\n1,true\n2,false\n3,true\n4,\n5,false\n", conv, false) catch { e => { assert false; return } }
+        let (bytes, stats) = res
+        assert stats.batches == 3u64
+        let reader = arrow.FileReader.new(bytes.view_of()) catch { e => { assert false; return } }
+        assert reader.num_batches() == 3u64
+        let r0 = read_cell(mut reader, bytes.view_of(), 0u64, 0u64, 1u64)?
+        let r4 = read_cell(mut reader, bytes.view_of(), 2u64, 0u64, 0u64)?
+        let r5 = read_cell(mut reader, bytes.view_of(), 2u64, 1u64, 0u64)?
+        let r6 = read_cell(mut reader, bytes.view_of(), 1u64, 1u64, 1u64)?
+        assert r0 is .Some(v) && v == "2"
+        assert r4 is .Some(v) && v == "5"
+        assert r5 is .Some(v) && v == "false"
+        assert r6 is .None
+    }
+}
+
+test "quoted numeric values still infer and parse as numbers" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let res = convert_text("n\n\"42\"\n\"7\"\n", ConvOpts {}, false) catch { e => { assert false; return } }
+        let (bytes, _) = res
+        let reader = arrow.FileReader.new(bytes.view_of()) catch { e => { assert false; return } }
+        assert col_type_name(reader, 0u64) == "Int64"
+        let c0 = read_cell(mut reader, bytes.view_of(), 0u64, 0u64, 0u64)?
+        assert c0 is .Some(v) && v == "42"
+    }
+}
+
+test "M2 output is byte-identical across thread counts" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let mut_rows: std.bytes.Bytes = std.bytes.Bytes.new()
+        mut_rows.push_str("id,name,score,flag\n")
+        for i in 0u64..40u64 {
+            mut_rows.push_u64(i)
+            mut_rows.push_byte(',')
+            mut_rows.push_str(if i % 3u64 == 0u64 { "\"q,\"\"x\"\"\"" } else { "plain" })
+            mut_rows.push_byte(',')
+            mut_rows.push_u64(i)
+            mut_rows.push_str(".5,")
+            mut_rows.push_str(if i % 2u64 == 0u64 { "true" } else { "false" })
+            mut_rows.push_byte('\n')
+        }
+        let text: str = std.text.from_utf8_slice(mut_rows.view_of()) ?? ""
+        let c1: ConvOpts = ConvOpts {}; c1.row_group_size = 7u64; c1.threads = 1u64
+        let c2: ConvOpts = ConvOpts {}; c2.row_group_size = 7u64; c2.threads = 2u64
+        let c4: ConvOpts = ConvOpts {}; c4.row_group_size = 7u64; c4.threads = 4u64
+        let c0: ConvOpts = ConvOpts {}; c0.row_group_size = 7u64; c0.threads = 0u64
+        let r1 = convert_text(text, c1, true) catch { e => { assert false; return } }
+        let (b1, s1) = r1
+        let r2 = convert_text(text, c2, true) catch { e => { assert false; return } }
+        let (b2, _) = r2
+        let r4 = convert_text(text, c4, true) catch { e => { assert false; return } }
+        let (b4, _) = r4
+        let r0 = convert_text(text, c0, true) catch { e => { assert false; return } }
+        let (b0, _) = r0
+        assert s1.threads == 1u64
+        assert b1.view_of().eq(b2.view_of())
+        assert b1.view_of().eq(b4.view_of())
+        assert b1.view_of().eq(b0.view_of())
+        assert s1.rows == 40u64
+        assert s1.batches == 6u64
+        assert s1.chunks == 6u64
+    }
+}
+
+test "M2 quoted newlines and CRLF survive chunk boundaries in parallel" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let text: str = "k,v\r\n\"line1\nline2\",\"a\"\"b\"\r\nplain,ok\r\n\"x,y\",z\r\nend,1\r\n"
+        let conv: ConvOpts = ConvOpts {}; conv.row_group_size = 1u64; conv.threads = 4u64
+        let res = convert_text(text, conv, true) catch { e => { assert false; return } }
+        let (bytes, stats) = res
+        assert stats.rows == 4u64
+        assert stats.batches == 4u64
+        let reader = arrow.FileReader.new(bytes.view_of()) catch { e => { assert false; return } }
+        assert reader.num_batches() == 4u64
+        let c01 = read_cell(mut reader, bytes.view_of(), 0u64, 1u64, 0u64)?
+        let c10 = read_cell(mut reader, bytes.view_of(), 1u64, 0u64, 0u64)?
+        let c23 = read_cell(mut reader, bytes.view_of(), 2u64, 0u64, 0u64)?
+        let c33 = read_cell(mut reader, bytes.view_of(), 3u64, 0u64, 0u64)?
+        assert c01 is .Some(v) && v == "a\"b"
+        assert c10 is .Some(v) && v == "plain"
+        assert c23 is .Some(v) && v == "x,y"
+        assert c33 is .Some(v) && v == "end"
+    }
+}
+
+test "M2 strict blank line error reports global line in later chunk" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let conv: ConvOpts = ConvOpts {}; conv.row_group_size = 2u64; conv.threads = 4u64; conv.strict = true
+        let r = convert_text("a\n1\n2\n\n3\n", conv, true)
+        let msg: str = match r {
+            .Ok(_) => { assert false; "ok" }
+            .Err(e) => {
+                assert e.exit_code() == 3u8
+                e.message()
+            }
+        }
+        assert msg.contains("line 4")
+    }
+}
+
+test "M2 cell type error reports global row across chunks" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let conv: ConvOpts = ConvOpts {}; conv.row_group_size = 2u64; conv.threads = 4u64
+        let ovs: Vec<TypeOverride> = [TypeOverride { col: "n", ty: ColType.Int64 }]
+        conv.type_overrides = ovs
+        let r = convert_text("n\n1\n2\n3\n4\nbad\n6\n", conv, true)
+        let msg: str = match r {
+            .Ok(_) => { assert false; "ok" }
+            .Err(e) => {
+                assert e.exit_code() == 4u8
+                e.message()
+            }
+        }
+        assert msg.contains("row 5")
+        assert msg.contains("\"n\"")
+    }
+}
+
+test "M2 ragged row error reports global line across chunks" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let conv: ConvOpts = ConvOpts {}; conv.row_group_size = 2u64; conv.threads = 4u64
+        let r = convert_text("a,b\n1,2\n3,4\n5,6,7\n", conv, true)
+        let msg: str = match r {
+            .Ok(_) => { assert false; "ok" }
+            .Err(e) => {
+                assert e.exit_code() == 3u8
+                e.message()
+            }
+        }
+        assert msg.contains("line 4")
+        assert msg.contains("3") && msg.contains("2")
+    }
+}
+
+test "M2 malformed CSV error has global line and byte offset" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let conv: ConvOpts = ConvOpts {}; conv.row_group_size = 2u64; conv.threads = 4u64
+        // unclosed quote starts at line 3, byte 9
+        let r = convert_text("a,b\n1,2\n\"unclosed\n", conv, true)
+        let msg: str = match r {
+            .Ok(_) => { assert false; "ok" }
+            .Err(e) => {
+                assert e.exit_code() == 3u8
+                e.message()
+            }
+        }
+        assert msg.contains("line 3")
+        assert msg.contains("byte 9")
+    }
+}
+
+test "M2 tiny memory budget still produces identical output" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let mut_b: std.bytes.Bytes = std.bytes.Bytes.new()
+        mut_b.push_str("n\n")
+        for i in 0u64..30u64 {
+            mut_b.push_u64(i)
+            mut_b.push_byte('\n')
+        }
+        let text: str = std.text.from_utf8_slice(mut_b.view_of()) ?? ""
+        let c1: ConvOpts = ConvOpts {}; c1.row_group_size = 8u64; c1.threads = 1u64
+        let c2: ConvOpts = ConvOpts {}; c2.row_group_size = 8u64; c2.threads = 8u64; c2.memory_budget = 8_388_608u64
+        let r1 = convert_text(text, c1, true) catch { e => { assert false; return } }
+        let (b1, _) = r1
+        let r2 = convert_text(text, c2, true) catch { e => { assert false; return } }
+        let (b2, s2) = r2
+        assert s2.rows == 30u64
+        assert b1.view_of().eq(b2.view_of())
+        // 30 rows / 8 per chunk = 4 chunks (8,8,8,6)
+        assert s2.batches == 4u64
+        assert s2.chunks == 4u64
+    }
+}
+
+test "M2 headerless parallel chunking with type inference" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let conv: ConvOpts = ConvOpts {}; conv.no_headers = true; conv.row_group_size = 3u64; conv.threads = 4u64
+        let res = convert_text("1,true\n2,false\n3,true\n4,false\n5,true\n6,false\n7,true\n", conv, true) catch { e => { assert false; return } }
+        let (bytes, stats) = res
+        assert stats.rows == 7u64
+        let reader = arrow.FileReader.new(bytes.view_of()) catch { e => { assert false; return } }
+        assert col_type_name(reader, 0u64) == "Int64"
+        assert col_type_name(reader, 1u64) == "Boolean"
+        assert reader.schema().fields[0].name == "column_1"
+    }
+}
+
+test "M3 Date32, Timestamp, Decimal128, Dictionary round-trip through the converter" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let conv: ConvOpts = ConvOpts {}; conv.row_group_size = 2u64; conv.threads = 4u64
+        conv.type_overrides = [
+            TypeOverride { col: "d", ty: ColType.Date32 },
+            TypeOverride { col: "ts", ty: ColType.Timestamp { unit: arrow.TimeUnit.Millisecond, tz: "UTC" } },
+            TypeOverride { col: "dec", ty: ColType.Decimal128 { precision: 10u8, scale: 2i8 } },
+            TypeOverride { col: "cat", ty: ColType.Dictionary },
+        ]
+        let text: str = "d,ts,dec,cat\n2024-01-01,2023-11-14T22:13:20.123Z,12.34,red\n1970-01-01,1970-01-01T00:00:00Z,-0.05,blue\n,,,red\n2024-02-29,2023-11-14 22:13:20,0,\n"
+        let res = convert_text(text, conv, true) catch { e => { assert false; return } }
+        let (bytes, stats) = res
+        assert stats.rows == 4u64
+        let reader = arrow.FileReader.new(bytes.view_of()) catch { e => { assert false; return } }
+        assert col_type_name(reader, 0u64) == "Other"  // date32: not in the M1 helper list
+        assert reader.schema().num_fields() == 4u64
+        // Date32: batch 0 rows 2024-01-01 (19723), 1970-01-01 (0); batch 1 row 1 (null)
+        let rb0 = reader.read_batch(bytes.view_of(), 0u64) catch { e => { assert false; return } }
+        match rb0.column(0u64) {
+            .Primitive(p) => {
+                assert p.data_type() is .Date32
+                assert p.i32_at(0u64) == 19723i32
+                assert p.i32_at(1u64) == 0i32
+            }
+            _ => assert false
+        }
+        match rb0.column(1u64) {
+            .Primitive(p) => {
+                assert p.data_type() is .Timestamp { .. }
+                assert p.i64_at(0u64) == 1_700_000_000_123i64
+                assert p.i64_at(1u64) == 0i64
+            }
+            _ => assert false
+        }
+        match rb0.column(2u64) {
+            .Primitive(p) => {
+                assert p.data_type() is .Decimal128 { precision: 10u8, scale: 2i8 }
+                let raw = p.raw_values()
+                assert std.bytes.load_u64_le(raw, 0u64) == 1234u64
+                assert std.bytes.load_u64_le(raw, 16u64) == 18446744073709551611u64
+                assert std.bytes.load_u64_le(raw, 24u64) == 18446744073709551615u64
+            }
+            _ => assert false
+        }
+        match rb0.column(3u64) {
+            .Dictionary(d) => {
+                assert d.key_index(0u64) == 1u64   // red -> key 1 (blue < red sorted)
+                assert d.key_index(1u64) == 0u64   // blue -> key 0
+                match d.values() {
+                    .Binary(ba) => { assert ba.bytes_at(0u64) == b"blue"; assert ba.bytes_at(1u64) == b"red" }
+                    _ => assert false
+                }
+            }
+            _ => assert false
+        }
+        // batch 1 rows: data row 2 (all null except cat=red) and data row 3 (cat empty = null)
+        let rb1: arrow.RecordBatch = reader.read_batch(bytes.view_of(), 1u64) catch { e => { assert false; return } }
+        match rb1.column(3u64) {
+            .Dictionary(d) => {
+                assert d.is_valid(0u64)
+                assert d.key_index(0u64) == 1u64   // red
+                assert d.is_valid(1u64) == false   // empty cat is null
+            }
+            _ => assert false
+        }
+    }
+}

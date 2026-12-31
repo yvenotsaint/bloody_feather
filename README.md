@@ -1,0 +1,190 @@
+# bloody_feather
+
+**A fast, small CSV → Apache Arrow IPC (Feather v2) converter written in [Blood](https://github.com/anomalyco/blood).**
+
+`bloody_feather` turns CSV/TSV files into Feather v2 files that pandas, Polars, DuckDB, Arrow,
+and pyarrow read directly. It is a single native binary: no runtime, no dependencies, no
+Python, no JVM.
+
+## Highlights
+
+- **Fast.** ~0.6 GB/s single-threaded and ~1.5 GB/s on 10 cores on synthetic data; 0.44–0.52 GB/s
+  on real MOEX FORTS orderlog CSVs (multi-threaded), with zero-copy field handling.
+- **Small.** 377 KiB release binary (`-Oz`), ~3.5 ms process startup.
+- **Typed.** Sampled type inference for `Null`, `Boolean`, `Int64`, `UInt64`, `Float64`,
+  `Utf8`/`LargeUtf8`; explicit `Date32`, `Timestamp(unit[, tz])`, `Decimal128(precision, scale)`,
+  and `Dictionary<Int32, Utf8>` via `-t`/`--schema`.
+- **Parallel & deterministic.** Chunked worker threads; output is byte-identical regardless of
+  `--threads`.
+- **Safe by construction.** Atomic output (temp file + rename), full validation, precise
+  `file:line`/row diagnostics, never silently drops a cell.
+- **Compression.** Optional zstd or lz4 Arrow IPC body compression (7.9× on orderlog data).
+- **Streaming.** `-` for stdin input and stdout output.
+
+## Install
+
+### Prebuilt binary
+
+Download the latest `bloody_feather-macos-arm64` from
+[Releases](https://github.com/yvenotsaint/bloody_feather/releases), mark it executable, and run it:
+
+```sh
+chmod +x bloody_feather-macos-arm64
+./bloody_feather-macos-arm64 --version
+```
+
+### Build from source
+
+Requires [Blood](https://github.com/anomalyco/blood) 0.0.28+ and Clang 16+
+(macOS 15+ arm64, Linux x86-64/arm64 — the source builds on all three; only the macOS arm64
+binary is attached to releases because it is built on macOS).
+
+```sh
+curl -fsSL https://blood-lang.org/install.sh | sh
+export PATH="$HOME/.blood/bin:$PATH"
+
+git clone https://github.com/yvenotsaint/bloody_feather.git
+cd bloody_feather
+blood build --release --opt z --lto full --strip-blame -o bloody_feather
+./bloody_feather --version
+```
+
+For maximum speed use `--opt 3` instead of `--opt z` (586 KiB vs 377 KiB, ~1.4× faster single-core).
+
+## Quick start
+
+```sh
+bloody_feather data.csv                 # -> data.feather
+bloody_feather data.csv out.feather -j 8
+bloody_feather --tsv data.tsv
+cat data.csv | bloody_feather - out.feather
+bloody_feather data.csv - > data.feather
+bloody_feather --compress zstd data.csv data.feather
+```
+
+## Usage
+
+```
+bloody_feather [OPTIONS] <INPUT.csv> [OUTPUT.feather]
+```
+
+| Option | Meaning |
+|---|---|
+| `-d, --delimiter CHAR` | field delimiter (default `,`) |
+| `-q, --quote CHAR` | quote character (default `"`) |
+| `--tsv` | shorthand for a tab delimiter |
+| `-H, --no-headers` | first row is data; columns are named `column_1…column_N` |
+| `--names a,b,c` | explicit column names (first row stays data) |
+| `--strict` | reject blank lines, ragged rows and bare quotes |
+| `--keep-bom` | keep a leading UTF-8 BOM as data (default: strip) |
+| `--row-group-size N` | rows per record batch (default 65536) |
+| `-j, --threads N` | worker threads (0 = auto: online CPUs, capped at 32; 1 = serial) |
+| `--memory-budget BYTES` | cap in-flight chunk working memory (default 512M; min 8M; K/M/G suffixes) |
+| `--infer-rows N` | rows sampled for type inference (default 1024; 0 = all Utf8) |
+| `-t, --type COL=TYPE` | override a column type (repeatable; COL is a name or 1-based number) |
+| `--schema FILE` | column schema file, one `name:TYPE` per line |
+| `--null-marker STR` | extra text treated as null (repeatable; empty is always null) |
+| `--compress CODEC` | compress record-batch body buffers: `zstd` or `lz4` (default: none) |
+| `--force` | overwrite OUTPUT when it exists |
+| `--durable` | fsync output and parent directory before exit |
+| `--stats` | print JSON statistics to stderr |
+| `--quiet` | suppress the summary line |
+
+`INPUT` or `OUTPUT` may be `-` (stdin spooled to a scratch file; stdout receives the file).
+
+Exit codes: `0` ok, `1` I/O, `2` usage, `3` malformed CSV, `4` type/schema, `5` output exists.
+
+### Column types
+
+Inference produces `Null`, `Boolean`, `Int64`, `UInt64`, `Float64`, `Utf8` (or `LargeUtf8` if
+forced). Explicit types via `-t COL=TYPE` or `--schema file`:
+
+```
+Null | Boolean | Int64 | UInt64 | Float64 | Utf8 | LargeUtf8
+Date32
+Timestamp(s | ms | us | ns [, timezone])
+Decimal128(precision, scale)
+Dictionary<Int32, Utf8>
+```
+
+Example `--schema` file:
+
+```
+# MOEX FORTS orderlog
+SYMBOL:Dictionary<Int32,Utf8>
+SYSTEM:Utf8
+TYPE:Dictionary<Int32,Utf8>
+MOMENT:Int64
+ID:Int64
+ACTION:Int64
+PRICE:Float64
+VOLUME:Int64
+ID_DEAL:Int64
+PRICE_DEAL:Float64
+```
+
+Value rules: unquoted empty field = null; a quoted empty string `""` is an empty string;
+`--null-marker` text is null; a non-conforming value fails with exit 4 naming the data row and
+column.
+
+## Performance
+
+Apple arm64 (10 logical CPUs), warm page cache, release build (`--opt 3 --lto full --strip-blame`).
+
+| Workload | Threads | Time | Throughput |
+|---|---|---|---|
+| 80.6 MB synthetic, 1M rows × 10 mixed cols | 1 | 130 ms | 621 MB/s |
+| 80.6 MB synthetic | 10 | 51 ms | **1,575 MB/s** |
+| MOEX orderlog CRU6 447 MB, 6.36M rows × 10 cols | 10 | 0.98 s | 456 MB/s |
+| MOEX orderlog CRU6 307 MB, 4.37M rows × 10 cols | 10 | 0.59 s | 518 MB/s |
+| 3.1 GB orderlog stress file, 44.6M rows | 10 | 10.1 s | 310 MB/s |
+
+| Metric | Value |
+|---|---|
+| Release binary (`-Oz --lto full --strip-blame`) | **377 KiB** |
+| Release binary (`-O3 --lto full --strip-blame`) | 586 KiB |
+| Startup (`--version`) | 3.6 ms |
+| 557 B CSV end-to-end | 3.9 ms |
+| 1 MiB CSV end-to-end | 6.7 ms |
+| `--compress zstd` on 447 MB orderlog | 440 MB → **56.4 MB** (7.9×) |
+| `--compress lz4` on 447 MB orderlog | 440 MB → 104.1 MB (4.3×) |
+
+RSS is roughly input size plus working buffers (the input is mmap'd whole): 117 MB serial /
+272 MB at `-j 10` for the 80.6 MB file; 448 MB / 709 MB for the 447 MB orderlog; 1.9 MB for a
+tiny file.
+
+## Validation
+
+- 80 unit and round-trip tests (`blood test`), `blood check`, `blood lint` (0 findings).
+- **Real-data oracle**: MOEX FORTS July 2026 orderlog (CRU6, 4 days, 22.3M rows) — every column
+  of every day compares **exactly** against the source Parquet (`pyarrow`); output is
+  byte-identical across `-j 1` and `-j 10`; stdin/stdout output matches file output.
+- Output verified readable by `pyarrow` 14 for every type, including dictionary columns,
+  zstd/lz4 compressed bodies, header-only files and multi-batch files.
+
+## Limits
+
+- Input is `mmap`'d whole, so RSS tracks file size; there is no bounded-memory file streaming yet.
+- `Utf8` columns are limited to 2 GiB of text per column (per-batch offsets); multi-GB **files**
+  work, a single >2 GiB text column does not.
+- Nested Arrow types (`List`, `Struct`, `Map`), `Time32`/`Time64`, `Float16`, and compressed
+  dictionary deltas are not supported.
+- Type inference samples the first 1024 rows; a later non-conforming value is an error (exit 4)
+  telling you to pass `-t COL=Utf8` or `--infer-rows 0`.
+
+## Development
+
+```sh
+blood check                # typecheck + ownership
+blood lint                 # soundness/style/dead-code lints
+blood test                 # 80 tests
+blood build --release --opt z --lto full --strip-blame -o bloody_feather
+```
+
+- `SPEC.md` — full specification and implementation history (M0–M5) with measurements.
+- `tools/pgo.sh` — PGO build recipe (`OPT=3` speed or `OPT=z` size).
+- `tools/moex_suite.py` — real-data suite on MOEX orderlog CSVs vs source Parquet.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

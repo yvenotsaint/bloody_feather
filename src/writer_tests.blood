@@ -1,0 +1,103 @@
+namespace bloody_feather
+
+/// Test helper: build an arrow Utf8 array from raw buffers (reference path).
+priv fn arrow_from_raw(r: RawCol) -> arrow.Array fails { arrow.Error } {
+    let nc: u64 = r.null_count
+    let nb: arrow.NullBuffer = if nc == 0u64 { arrow.NullBuffer.new_valid(r.rows) } else {
+        arrow.NullBuffer.from_parts(arrow.Buffer.from_slice(r.validity.view_of()), 0u64, r.rows, nc)?
+    }
+    match r.kind {
+        .Two { offsets, data } => {
+            let ob: arrow.Buffer = arrow.Buffer.from_slice(offsets)
+            let db: arrow.Buffer = arrow.Buffer.from_slice(data)
+            let ba: arrow.BinaryArray = arrow.BinaryArray.from_parts(arrow.BinaryKind.Utf8, move ob, move db, move nb, 0u64, r.rows)?
+            arrow.Array.Binary(move ba)
+        }
+        _ => fail arrow.Error.TypeMismatch
+    }
+}
+
+test "raw record-batch message matches arrow.StreamWriter byte-for-byte and reads back" {
+    provide { std.sys.Host } {
+        // Build two batches from ColBuild (raw path), and the same batches as arrow arrays
+        // (reference path via arrow.StreamWriter, uncompressed 8-byte alignment).
+        let kinds: Vec<ColType> = [ColType.Utf8]
+        let schema: arrow.Schema = schema_for(["k"], kinds)
+
+        let b0: ColBuild = ColBuild.new(ColType.Utf8, 4u64, 16u64)
+        b0.push_value(b"a") ?? (fail CellErrKind.NotNull)
+        b0.push_null()
+        b0.push_value(b"ccc") ?? (fail CellErrKind.NotNull)
+        let raw0: RawCol = b0.to_raw() ?? (fail arrow.Error.InvalidBuffer)
+        let rows0: u64 = raw0.rows
+        let rcols0: Vec<RawCol> = [raw0]
+        let msg0: MsgBytes = write_record_batch_msg(rcols0.view_of(), rows0, Codec.None)
+
+        let b1: ColBuild = ColBuild.new(ColType.Utf8, 4u64, 16u64)
+        b1.push_value(b"x") ?? (fail CellErrKind.NotNull)
+        b1.push_value(b"yy") ?? (fail CellErrKind.NotNull)
+        let raw1: RawCol = b1.to_raw() ?? (fail arrow.Error.InvalidBuffer)
+        let rows1: u64 = raw1.rows
+        let rcols1: Vec<RawCol> = [raw1]
+        let msg1: MsgBytes = write_record_batch_msg(rcols1.view_of(), rows1, Codec.None)
+
+        // Reference: arrow arrays + StreamWriter (schema msg + batches + EOS).
+        let ab0: ColBuild = ColBuild.new(ColType.Utf8, 4u64, 16u64)
+        ab0.push_value(b"a") ?? (fail CellErrKind.NotNull)
+        ab0.push_null()
+        ab0.push_value(b"ccc") ?? (fail CellErrKind.NotNull)
+        let a0: arrow.Array = arrow_from_raw(ab0.to_raw() ?? (fail arrow.Error.InvalidBuffer)) ?? (fail arrow.Error.InvalidBuffer)
+        let cols0: Vec<arrow.Array> = [a0]
+        let batch0: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), move cols0) ?? (fail arrow.Error.InvalidBuffer)
+        let ab1: ColBuild = ColBuild.new(ColType.Utf8, 4u64, 16u64)
+        ab1.push_value(b"x") ?? (fail CellErrKind.NotNull)
+        ab1.push_value(b"yy") ?? (fail CellErrKind.NotNull)
+        let a1: arrow.Array = arrow_from_raw(ab1.to_raw() ?? (fail arrow.Error.InvalidBuffer)) ?? (fail arrow.Error.InvalidBuffer)
+        let cols1: Vec<arrow.Array> = [a1]
+        let batch1: arrow.RecordBatch = arrow.RecordBatch.new(schema.clone(), move cols1) ?? (fail arrow.Error.InvalidBuffer)
+        let sw: arrow.StreamWriter = arrow.StreamWriter.new(schema.clone()) ?? (fail arrow.Error.InvalidBuffer)
+        sw.write_batch(batch0) ?? (fail arrow.Error.InvalidBuffer)
+        sw.write_batch(batch1) ?? (fail arrow.Error.InvalidBuffer)
+        let reference: std.bytes.Bytes = sw.finish()
+
+        // Ours: the same stream framing (schema message, raw batch messages, EOS) without the
+        // file-format magic `IpcStream.begin` adds.
+        let got: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+        let _ = arrow.write_schema_message(mut got, schema, arrow.IpcWriteOptions {}) ?? (fail arrow.Error.InvalidBuffer)
+        got.push_bytes(msg0.bytes.view_of())
+        got.push_bytes(msg1.bytes.view_of())
+        got.push_u32_le(0xffff_ffffu32)
+        got.push_u32_le(0u32)
+
+        assert got.len() == reference.len()
+        assert got.view_of().eq(reference.view_of())
+
+        // And the stream decodes with StreamReader.
+        let sr: arrow.StreamReader = arrow.StreamReader.new(got.view_of()) ?? (fail arrow.Error.InvalidBuffer)
+        let nb0: Option<arrow.RecordBatch> = sr.next_batch(got.view_of()) ?? (fail arrow.Error.InvalidBuffer)
+        match nb0 {
+            .Some(rb0) => {
+                assert rb0.num_rows() == 3u64
+                match rb0.column(0u64) {
+                    .Binary(ba) => {
+                        assert ba.null_count() == 1u64
+                        assert ba.bytes_at(0u64) == b"a"
+                        assert ba.bytes_at(2u64) == b"ccc"
+                    }
+                    _ => assert false
+                }
+            }
+            .None => assert false
+        }
+    }
+}
+
+test "empty file (schema, zero batches) round-trips" {
+    let schema: arrow.Schema = schema_for(["only"], [ColType.Utf8])
+    let full: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    let stream: IpcStream = IpcStream.begin(schema, mut full, Codec.None) ?? (fail AppError.Arrow { e: arrow.Error.InvalidBuffer })
+    stream.finish(mut full) ?? (fail AppError.Arrow { e: arrow.Error.InvalidBuffer })
+    let reader = arrow.FileReader.new(full.view_of()) ?? (fail AppError.Arrow { e: arrow.Error.InvalidBuffer })
+    assert reader.num_batches() == 0u64
+    assert reader.schema().num_fields() == 1u64
+}

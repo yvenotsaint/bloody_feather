@@ -1,0 +1,478 @@
+namespace bloody_feather
+
+/// Arrow IPC MetadataVersion.V5 (numeric value 4).
+const MSG_METADATA_V5: i16 = 4i16
+
+/// Arrow IPC MessageHeader tags.
+const MSG_SCHEMA: u8 = 1u8
+const MSG_DICT_BATCH: u8 = 2u8
+const MSG_RECORD_BATCH: u8 = 3u8
+
+/// IPC continuation marker before every encapsulated message.
+const MSG_CONTINUATION: u32 = 0xffff_ffffu32
+
+/// Optional Arrow IPC body compression (`--compress`).
+@derive(Copy, Eq, Show)
+pub enum Codec {
+    None
+    /// LZ4_FRAME (Arrow BodyCompression codec 0).
+    Lz4
+    /// ZSTD (Arrow BodyCompression codec 1).
+    Zstd
+}
+
+/// BodyCompression codec byte for [[Codec]].
+priv fn codec_byte(c: Codec) -> i8 {
+    match c {
+        .Lz4 => 0i8
+        .Zstd => 1i8
+        .None => 0i8
+    }
+}
+
+/// Uncompressed IPC record-batch body layout, built from raw column buffers.
+///
+/// `RawCol` is one column's IPC-ready buffers: optional validity bitmap plus the value
+/// buffer(s), already little-endian in Arrow's wire layout. Building the message from raw
+/// bytes (instead of `arrow`'s `RecordBatch` + compression-aware writer) keeps the zstd/lz4
+/// codecs out of the binary and skips per-batch array validation.
+pub struct RawCol {
+    pub rows: u64
+    pub null_count: u64
+    /// Validity bitmap bytes (LSB-first, 1 = valid). Empty when `null_count == 0`.
+    pub validity: Vec<u8>
+    pub kind: RawColKind
+}
+
+/// Value buffers of a [[RawCol]].
+pub enum RawColKind {
+    /// `Null` column: no value buffers at all.
+    Empty
+    /// Boolean bitmap, fixed-width values (Int64/UInt64/Float64/Date32/Timestamp/
+    /// Decimal128) or Dictionary Int32 keys: one contiguous values buffer.
+    One { values: Vec<u8> }
+    /// Utf8 / LargeUtf8: offsets buffer (row count + 1 entries) and data bytes.
+    Two { offsets: Vec<u8>, data: Vec<u8> }
+}
+
+/// A serialized uncompressed IPC record-batch message plus its header/body sizes.
+pub struct MsgBytes {
+    pub bytes: Vec<u8>
+    pub meta_len: u64
+    pub body_len: u64
+}
+
+priv fn align_up_msg(v: u64, a: u64) -> u64 {
+    (v + a - 1u64) / a * a
+}
+
+/// Write zero bytes so `out.len()` is a multiple of `a`.
+priv fn pad_to(mut out: Vec<u8>, a: u64) {
+    let rem: u64 = out.len() % a
+    if rem != 0u64 {
+        let n: u64 = a - rem
+        let i: u64 = 0u64
+        while i < n {
+            out.push_byte(0u8)
+            i += 1u64
+        }
+    }
+}
+
+/// Total body bytes for `cols` at alignment `a`: every buffer is aligned before it starts
+/// (zero-length buffers still consume a descriptor but no body bytes), and the body ends
+/// padded to `a`.
+priv fn body_len_of(cols: [RawCol], a: u64) -> u64 {
+    let pos: u64 = 0u64
+    for i in 0u64..cols.len() {
+        if cols[i].kind is .Empty { continue }
+        pos = align_up_msg(pos, a) + cols[i].validity.len()
+        match cols[i].kind {
+            .Empty => {}
+            .One { values } => { pos = align_up_msg(pos, a) + values.len() }
+            .Two { offsets, data } => {
+                pos = align_up_msg(pos, a) + offsets.len()
+                pos = align_up_msg(pos, a) + data.len()
+            }
+        }
+    }
+    align_up_msg(pos, a)
+}
+
+/// Append `len` zero bytes.
+priv fn push_zeros(mut out: Vec<u8>, len: u64) {
+    let i: u64 = 0u64
+    while i < len {
+        out.push_byte(0u8)
+        i += 1u64
+    }
+}
+
+/// Emit the buffer bytes themselves directly into `out` (which already holds the header),
+/// padding to `a` before each buffer exactly as [[body_len_of]] measured.
+priv fn emit_body(mut out: Vec<u8>, cols: [RawCol], a: u64) {
+    let body_base: u64 = out.len()
+    for i in 0u64..cols.len() {
+        if cols[i].kind is .Empty { continue }
+        let rem0: u64 = (out.len() - body_base) % a
+        if rem0 != 0u64 { push_zeros(mut out, a - rem0) }
+        if cols[i].validity.len() > 0u64 { out.push_bytes(cols[i].validity) }
+        match cols[i].kind {
+            .Empty => {}
+            .One { values } => {
+                let rem1: u64 = (out.len() - body_base) % a
+                if rem1 != 0u64 { push_zeros(mut out, a - rem1) }
+                if values.len() > 0u64 { out.push_bytes(values) }
+            }
+            .Two { offsets, data } => {
+                let rem1: u64 = (out.len() - body_base) % a
+                if rem1 != 0u64 { push_zeros(mut out, a - rem1) }
+                if offsets.len() > 0u64 { out.push_bytes(offsets) }
+                let rem2: u64 = (out.len() - body_base) % a
+                if rem2 != 0u64 { push_zeros(mut out, a - rem2) }
+                if data.len() > 0u64 { out.push_bytes(data) }
+            }
+        }
+    }
+    let rem_end: u64 = (out.len() - body_base) % a
+    if rem_end != 0u64 { push_zeros(mut out, a - rem_end) }
+}
+
+/// Field nodes and buffer descriptors for `cols`, matching the body layout of
+/// [[body_len_of]]/[[emit_body]].
+priv fn build_nodes_descs(cols: [RawCol], a: u64) -> (Vec<u8>, Vec<u8>) {
+    let nodes: Vec<u8> = Vec.with_capacity<u8>(cols.len() * 16u64)
+    let descs: Vec<u8> = Vec.with_capacity<u8>(cols.len() * 40u64)
+    let pos: u64 = 0u64
+    for i in 0u64..cols.len() {
+        let rows: u64 = cols[i].rows
+        if cols[i].kind is .Empty {
+            // Arrow `Null` arrays carry no buffers: only the field node (all rows null).
+            nodes.push_u64_le(rows)
+            nodes.push_u64_le(rows)
+            continue
+        }
+        nodes.push_u64_le(rows)
+        nodes.push_u64_le(cols[i].null_count)
+        // Validity bitmap descriptor is always present for non-Null columns.
+        pos = align_up_msg(pos, a)
+        descs.push_u64_le(pos)
+        descs.push_u64_le(cols[i].validity.len())
+        pos += cols[i].validity.len()
+        match cols[i].kind {
+            .Empty => {}
+            .One { values } => {
+                pos = align_up_msg(pos, a)
+                descs.push_u64_le(pos)
+                descs.push_u64_le(values.len())
+                pos += values.len()
+            }
+            .Two { offsets, data } => {
+                pos = align_up_msg(pos, a)
+                descs.push_u64_le(pos)
+                descs.push_u64_le(offsets.len())
+                pos += offsets.len()
+                pos = align_up_msg(pos, a)
+                descs.push_u64_le(pos)
+                descs.push_u64_le(data.len())
+                pos += data.len()
+            }
+        }
+    }
+    (nodes, descs)
+}
+
+/// Build a FlatBuffers `Message` wrapper around a `RecordBatch` table from nodes/descriptors.
+priv fn record_batch_message_fb(num_rows: u64, nodes: [u8], descs: [u8], body_len: u64, codec: Codec) -> Vec<u8> {
+    let fb: arrow.FbBuilder = arrow.FbBuilder.with_capacity(512u64)
+    let nodes_vec: u32 = fb.create_struct_vector(nodes, nodes.len() / 16u64, 8u64)
+    let bufs_vec: u32 = fb.create_struct_vector(descs, descs.len() / 16u64, 8u64)
+    let comp_off: Option<u32> = if codec is .None { .None } else {
+        fb.start_table(2u64)
+        fb.add_i8(0u64, codec_byte(codec))
+        fb.add_i8(1u64, 0i8)   // BodyCompressionMethod.BUFFER
+        .Some(fb.end_table())
+    }
+    fb.start_table(4u64)
+    fb.add_i64(0u64, num_rows.to_i64())
+    fb.add_uoffset(1u64, nodes_vec)
+    fb.add_uoffset(2u64, bufs_vec)
+    match comp_off {
+        .Some(c) => { fb.add_uoffset(3u64, c) }
+        .None => {}
+    }
+    let rb: u32 = fb.end_table()
+    fb.start_table(4u64)
+    fb.add_i16(0u64, MSG_METADATA_V5)
+    fb.add_u8(1u64, MSG_RECORD_BATCH)
+    fb.add_uoffset(2u64, rb)
+    fb.add_i64(3u64, body_len.to_i64())
+    let root: u32 = fb.end_table()
+    let out: Vec<u8> = fb.finish(root).to_vec()
+    out
+}
+
+/// Build a FlatBuffers `Message` wrapper around a `DictionaryBatch` table.
+priv fn dict_batch_message_fb(dict_id: i64, num_rows: u64, nodes: [u8], descs: [u8], body_len: u64, codec: Codec) -> Vec<u8> {
+    let fb: arrow.FbBuilder = arrow.FbBuilder.with_capacity(512u64)
+    let nodes_vec: u32 = fb.create_struct_vector(nodes, nodes.len() / 16u64, 8u64)
+    let bufs_vec: u32 = fb.create_struct_vector(descs, descs.len() / 16u64, 8u64)
+    let comp_off: Option<u32> = if codec is .None { .None } else {
+        fb.start_table(2u64)
+        fb.add_i8(0u64, codec_byte(codec))
+        fb.add_i8(1u64, 0i8)
+        .Some(fb.end_table())
+    }
+    fb.start_table(4u64)
+    fb.add_i64(0u64, num_rows.to_i64())
+    fb.add_uoffset(1u64, nodes_vec)
+    fb.add_uoffset(2u64, bufs_vec)
+    match comp_off {
+        .Some(c) => { fb.add_uoffset(3u64, c) }
+        .None => {}
+    }
+    let rb: u32 = fb.end_table()
+    fb.start_table(3u64)
+    fb.add_i64(0u64, dict_id)
+    fb.add_uoffset(1u64, rb)
+    let db: u32 = fb.end_table()
+    fb.start_table(4u64)
+    fb.add_i16(0u64, MSG_METADATA_V5)
+    fb.add_u8(1u64, MSG_DICT_BATCH)
+    fb.add_uoffset(2u64, db)
+    fb.add_i64(3u64, body_len.to_i64())
+    let root: u32 = fb.end_table()
+    let out: Vec<u8> = fb.finish(root).to_vec()
+    out
+}
+
+/// Serialize one uncompressed record-batch IPC message from raw columns into a single
+/// buffer (header + body), with no intermediate body copy.
+pub fn write_record_batch_msg(cols: [RawCol], num_rows: u64, codec: Codec) -> MsgBytes {
+    if !(codec is .None) {
+        return write_record_batch_msg_compressed(cols, num_rows, codec)
+    }
+    let a: u64 = 8u64
+    let body_len: u64 = body_len_of(cols, a)
+    let (nodes, descs): (Vec<u8>, Vec<u8>) = build_nodes_descs(cols, a)
+    let fb_bytes: Vec<u8> = record_batch_message_fb(num_rows, nodes.view_of(), descs.view_of(), body_len, .None)
+    let header_raw: u64 = 8u64 + fb_bytes.len()
+    let header_total: u64 = align_up_msg(header_raw, a)
+    let padded_fb_len: u64 = header_total - 8u64
+    let out: Vec<u8> = Vec.with_capacity<u8>(header_total + body_len)
+    out.push_u32_le(MSG_CONTINUATION)
+    out.push_u32_le(padded_fb_len.to_u32())
+    out.push_bytes(fb_bytes.view_of())
+    push_zeros(mut out, padded_fb_len - fb_bytes.len())
+    emit_body(mut out, cols, a)
+    MsgBytes { bytes: move out, meta_len: header_total, body_len }
+}
+
+/// One Arrow IPC compressed buffer: 8-byte little-endian uncompressed length (or all-ones
+/// when stored raw) followed by the payload.
+struct CompBuf {
+    priv payload: Vec<u8>
+}
+
+/// Reusable per-message compression state for one codec.
+struct CompState {
+    priv codec: Codec
+    priv zstd: std.compress.zstd.CompressScratch
+    priv lz4: lz4.CompressScratch
+    priv tmp: Vec<u8>
+}
+
+priv fn CompState.new(codec: Codec) -> CompState {
+    CompState { codec, zstd: std.compress.zstd.CompressScratch.new(), lz4: lz4.CompressScratch.new(), tmp: Vec.new<u8>() }
+}
+
+pub fn CompState.compress_into(mut s: CompState, raw: [u8]) {
+    s.tmp.clear()
+    match s.codec {
+        .Lz4 => {
+            let opts: lz4.FrameOptions = lz4.FrameOptions {
+                block_size: lz4.BlockSize.K64,
+                content_size: false,
+                content_checksum: false,
+                block_checksum: false,
+                acceleration: 1u32,
+            }
+            let _ = lz4.compress_frame_with_scratch_into(raw, opts, mut s.lz4, mut s.tmp)
+        }
+        .Zstd => {
+            let _ = std.compress.zstd.compress_with_scratch_into(raw, mut s.zstd, mut s.tmp)
+        }
+        .None => { s.tmp.push_bytes(raw) }
+    }
+}
+
+priv fn encode_compressed_buf(raw: [u8], mut state: CompState) -> CompBuf {
+    if raw.len() == 0u64 {
+        return CompBuf { payload: Vec.new<u8>() }
+    }
+    state.compress_into(raw)
+    let clen: u64 = state.tmp.len()
+    if clen < raw.len() {
+        let out: Vec<u8> = Vec.with_capacity<u8>(8u64 + clen)
+        out.push_u64_le(raw.len())
+        out.push_bytes(state.tmp.view_of())
+        CompBuf { payload: move out }
+    } else {
+        // Arrow stores an incompressible/expanding buffer raw with an all-ones length header.
+        let out: Vec<u8> = Vec.with_capacity<u8>(8u64 + raw.len())
+        out.push_u64_le(std.u64.MAX)
+        out.push_bytes(raw)
+        CompBuf { payload: move out }
+    }
+}
+
+priv fn emit_compressed_body(mut out: Vec<u8>, bufs: [CompBuf], a: u64) {
+    let body_base: u64 = out.len()
+    for i in 0u64..bufs.len() {
+        let pl: [u8] = bufs[i].payload.view_of()
+        if pl.len() > 0u64 {
+            let rem: u64 = (out.len() - body_base) % a
+            if rem != 0u64 { push_zeros(mut out, a - rem) }
+            out.push_bytes(pl)
+        }
+    }
+    let rem_end: u64 = (out.len() - body_base) % a
+    if rem_end != 0u64 { push_zeros(mut out, a - rem_end) }
+}
+
+/// Build nodes and descriptors for the compressed body layout (each buffer is an encoded
+/// [[CompBuf]] prefixed by its 8-byte length header when non-empty).
+priv fn build_compressed_nodes_descs(cols: [RawCol], bufs: [CompBuf], a: u64) -> (Vec<u8>, Vec<u8>, u64) {
+    let nodes: Vec<u8> = Vec.with_capacity<u8>(cols.len() * 16u64)
+    let descs: Vec<u8> = Vec.with_capacity<u8>(cols.len() * 40u64)
+    let pos: u64 = 0u64
+    let bi: u64 = 0u64
+    for i in 0u64..cols.len() {
+        let rows: u64 = cols[i].rows
+        if cols[i].kind is .Empty {
+            nodes.push_u64_le(rows)
+            nodes.push_u64_le(rows)
+            continue
+        }
+        nodes.push_u64_le(rows)
+        nodes.push_u64_le(cols[i].null_count)
+        // Validity buffer
+        let vlen: u64 = bufs[bi].payload.len()
+        if vlen > 0u64 { pos = align_up_msg(pos, a) }
+        descs.push_u64_le(pos)
+        descs.push_u64_le(vlen)
+        pos += vlen
+        bi += 1u64
+        match cols[i].kind {
+            .Empty => {}
+            .One { .. } => {
+                let len1: u64 = bufs[bi].payload.len()
+                if len1 > 0u64 { pos = align_up_msg(pos, a) }
+                descs.push_u64_le(pos)
+                descs.push_u64_le(len1)
+                pos += len1
+                bi += 1u64
+            }
+            .Two { .. } => {
+                let len1: u64 = bufs[bi].payload.len()
+                if len1 > 0u64 { pos = align_up_msg(pos, a) }
+                descs.push_u64_le(pos)
+                descs.push_u64_le(len1)
+                pos += len1
+                bi += 1u64
+                let len2: u64 = bufs[bi].payload.len()
+                if len2 > 0u64 { pos = align_up_msg(pos, a) }
+                descs.push_u64_le(pos)
+                descs.push_u64_le(len2)
+                pos += len2
+                bi += 1u64
+            }
+        }
+    }
+    let body_len: u64 = align_up_msg(pos, a)
+    (nodes, descs, body_len)
+}
+
+/// Serialize a record-batch message with zstd-compressed body buffers (`--compress zstd`).
+pub fn write_record_batch_msg_compressed(cols: [RawCol], num_rows: u64, codec: Codec) -> MsgBytes {
+    let a: u64 = 8u64
+    let state: CompState = CompState.new(codec)
+    let bufs: Vec<CompBuf> = Vec.with_capacity<CompBuf>(8u64)
+    for i in 0u64..cols.len() {
+        if cols[i].kind is .Empty { continue }
+        bufs.push(encode_compressed_buf(cols[i].validity.view_of(), mut state))
+        match cols[i].kind {
+            .Empty => {}
+            .One { values } => { bufs.push(encode_compressed_buf(values.view_of(), mut state)) }
+            .Two { offsets, data } => {
+                bufs.push(encode_compressed_buf(offsets.view_of(), mut state))
+                bufs.push(encode_compressed_buf(data.view_of(), mut state))
+            }
+        }
+    }
+    let (nodes, descs, body_len): (Vec<u8>, Vec<u8>, u64) = build_compressed_nodes_descs(cols, bufs.view_of(), a)
+    let fb_bytes: Vec<u8> = record_batch_message_fb(num_rows, nodes.view_of(), descs.view_of(), body_len, codec)
+    let header_raw: u64 = 8u64 + fb_bytes.len()
+    let header_total: u64 = align_up_msg(header_raw, a)
+    let padded_fb_len: u64 = header_total - 8u64
+    let out: Vec<u8> = Vec.with_capacity<u8>(header_total + body_len)
+    out.push_u32_le(MSG_CONTINUATION)
+    out.push_u32_le(padded_fb_len.to_u32())
+    out.push_bytes(fb_bytes.view_of())
+    push_zeros(mut out, padded_fb_len - fb_bytes.len())
+    emit_compressed_body(mut out, bufs.view_of(), a)
+    MsgBytes { bytes: move out, meta_len: header_total, body_len }
+}
+
+/// Serialize one dictionary-batch IPC message for a `Dictionary<Int32, Utf8>` column whose
+/// sorted values are `offsets`/`data` (an all-valid Utf8 array). `compress` selects zstd
+/// body compression.
+pub fn write_dictionary_msg(dict_id: i64, move offsets: Vec<u8>, move data: Vec<u8>, num_values: u64, codec: Codec) -> MsgBytes {
+    let col: RawCol = RawCol {
+        rows: num_values,
+        null_count: 0u64,
+        validity: Vec.new<u8>(),
+        kind: RawColKind.Two { offsets: move offsets, data: move data },
+    }
+    let cols: Vec<RawCol> = Vec.with_capacity(1u64)
+    cols.push(col)
+    let a: u64 = 8u64
+    if !(codec is .None) {
+        let state: CompState = CompState.new(codec)
+        let bufs: Vec<CompBuf> = Vec.with_capacity<CompBuf>(8u64)
+        // validity is empty; then offsets, data
+        bufs.push(encode_compressed_buf(cols[0].validity.view_of(), mut state))
+        match cols[0].kind {
+            .Two { offsets: offs, data: d } => {
+                bufs.push(encode_compressed_buf(offs.view_of(), mut state))
+                bufs.push(encode_compressed_buf(d.view_of(), mut state))
+            }
+            _ => {}
+        }
+        let (nodes, descs, body_len): (Vec<u8>, Vec<u8>, u64) = build_compressed_nodes_descs(cols.view_of(), bufs.view_of(), a)
+        let fb_bytes: Vec<u8> = dict_batch_message_fb(dict_id, num_values, nodes.view_of(), descs.view_of(), body_len, codec)
+        let header_raw: u64 = 8u64 + fb_bytes.len()
+        let header_total: u64 = align_up_msg(header_raw, a)
+        let padded_fb_len: u64 = header_total - 8u64
+        let out: Vec<u8> = Vec.with_capacity<u8>(header_total + body_len)
+        out.push_u32_le(MSG_CONTINUATION)
+        out.push_u32_le(padded_fb_len.to_u32())
+        out.push_bytes(fb_bytes.view_of())
+        push_zeros(mut out, padded_fb_len - fb_bytes.len())
+        emit_compressed_body(mut out, bufs.view_of(), a)
+        return MsgBytes { bytes: move out, meta_len: header_total, body_len }
+    }
+    let body_len: u64 = body_len_of(cols.view_of(), a)
+    let (nodes, descs): (Vec<u8>, Vec<u8>) = build_nodes_descs(cols.view_of(), a)
+    let fb_bytes: Vec<u8> = dict_batch_message_fb(dict_id, num_values, nodes.view_of(), descs.view_of(), body_len, .None)
+    let header_raw: u64 = 8u64 + fb_bytes.len()
+    let header_total: u64 = align_up_msg(header_raw, a)
+    let padded_fb_len: u64 = header_total - 8u64
+    let out: Vec<u8> = Vec.with_capacity<u8>(header_total + body_len)
+    out.push_u32_le(MSG_CONTINUATION)
+    out.push_u32_le(padded_fb_len.to_u32())
+    out.push_bytes(fb_bytes.view_of())
+    push_zeros(mut out, padded_fb_len - fb_bytes.len())
+    emit_body(mut out, cols.view_of(), a)
+    MsgBytes { bytes: move out, meta_len: header_total, body_len }
+}

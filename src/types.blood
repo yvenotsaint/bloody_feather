@@ -1,0 +1,521 @@
+namespace bloody_feather
+
+/// Arrow column type produced from a CSV column (M3 type set).
+@derive(Eq, Show)
+pub enum ColType {
+    Null
+    Boolean
+    Int64
+    UInt64
+    Float64
+    Utf8
+    LargeUtf8
+    Date32
+    /// `Timestamp(unit, timezone?)`; an empty `tz` means a naive (timezone-less) field.
+    Timestamp { unit: arrow.TimeUnit, tz: str }
+    Decimal128 { precision: u8, scale: i8 }
+    /// `Dictionary<Int32, Utf8>` (opt-in via `-t`/`--schema`, unordered).
+    Dictionary
+}
+
+/// Canonical type name used in messages and `--schema`/`-t`.
+pub fn ColType.label(t: view ColType) -> str {
+    match t {
+        .Null => "Null"
+        .Boolean => "Boolean"
+        .Int64 => "Int64"
+        .UInt64 => "UInt64"
+        .Float64 => "Float64"
+        .Utf8 => "Utf8"
+        .LargeUtf8 => "LargeUtf8"
+        .Date32 => "Date32"
+        .Timestamp { unit, tz } => {
+            let u: str = unit_label(unit)
+            if tz.len() == 0u64 { "Timestamp($u)" } else { "Timestamp($u,$tz)" }
+        }
+        .Decimal128 { precision, scale } => "Decimal128(${precision},${scale})"
+        .Dictionary => "Dictionary<Int32,Utf8>"
+    }
+}
+
+/// Short unit name for Timestamp labels.
+pub fn unit_label(u: arrow.TimeUnit) -> str {
+    match u {
+        .Second => "s"
+        .Millisecond => "ms"
+        .Microsecond => "us"
+        .Nanosecond => "ns"
+    }
+}
+
+/// Parse a timestamp unit name: `s`, `ms`, `us`, `ns`.
+pub fn parse_unit(s: str) -> Option<arrow.TimeUnit> {
+    if std.text.eq_ignore_ascii_case(s, "s") || std.text.eq_ignore_ascii_case(s, "second") || std.text.eq_ignore_ascii_case(s, "seconds") { return .Some(.Second) }
+    if std.text.eq_ignore_ascii_case(s, "ms") || std.text.eq_ignore_ascii_case(s, "millisecond") || std.text.eq_ignore_ascii_case(s, "milliseconds") { return .Some(.Millisecond) }
+    if std.text.eq_ignore_ascii_case(s, "us") || std.text.eq_ignore_ascii_case(s, "microsecond") || std.text.eq_ignore_ascii_case(s, "microseconds") { return .Some(.Microsecond) }
+    if std.text.eq_ignore_ascii_case(s, "ns") || std.text.eq_ignore_ascii_case(s, "nanosecond") || std.text.eq_ignore_ascii_case(s, "nanoseconds") { return .Some(.Nanosecond) }
+    .None
+}
+
+/// Arrow logical type for a column type.
+pub fn ColType.arrow_type(t: view ColType) -> arrow.DataType {
+    match t {
+        .Null => .Null
+        .Boolean => .Boolean
+        .Int64 => .Int64
+        .UInt64 => .UInt64
+        .Float64 => .Float64
+        .Utf8 => .Utf8
+        .LargeUtf8 => .LargeUtf8
+        .Date32 => .Date32
+        .Timestamp { unit, tz } => .Timestamp {
+            unit,
+            timezone: if tz.len() == 0u64 { .None } else { .Some(tz.clone()) },
+        }
+        .Decimal128 { precision, scale } => .Decimal128 { precision, scale }
+        .Dictionary => .Dictionary {
+            key_type: .Int32,
+            value_type: std.Box.new(.Utf8),
+            ordered: false,
+        }
+    }
+}
+
+/// One `-t COL=TYPE` override.
+pub struct TypeOverride {
+    pub col: str
+    pub ty: ColType
+}
+
+/// A single non-null field's observed shape, combined per column by [[join]].
+@derive(Copy, Eq, Show)
+pub enum Obs {
+    /// No non-null observation yet (null-only so far).
+    Empty
+    Bool
+    /// Int64 fitting value, all non-negative so far.
+    IntPos
+    /// Int64 fitting value, at least one negative seen.
+    IntAny
+    /// Value above i64::MAX (fits u64).
+    Uint
+    Float
+    Text
+}
+
+/// Join two observations for one column along the widening lattice:
+/// Bool < Int < Uint/Float < Text, with Boolean never mixing with numbers.
+pub fn join(a: Obs, b: Obs) -> Obs {
+    match a {
+        .Empty => b
+        .Text => .Text
+        .Bool => {
+            if b is .Bool || b is .Empty { .Bool } else { .Text }
+        }
+        .Float => {
+            if b is .Bool || b is .Text { .Text } else { .Float }
+        }
+        .IntPos => match b {
+            .Empty => .IntPos
+            .IntPos => .IntPos
+            .IntAny => .IntAny
+            .Uint => .Uint
+            .Float => .Float
+            .Bool => .Text
+            .Text => .Text
+        }
+        .IntAny => match b {
+            .Empty => .IntAny
+            .IntPos => .IntAny
+            .IntAny => .IntAny
+            .Uint => .Float
+            .Float => .Float
+            .Bool => .Text
+            .Text => .Text
+        }
+        .Uint => match b {
+            .Empty => .Uint
+            .IntPos => .Uint
+            .IntAny => .Float
+            .Uint => .Uint
+            .Float => .Float
+            .Bool => .Text
+            .Text => .Text
+        }
+    }
+}
+
+/// Final column type for a column's accumulated observation.
+pub fn final_type(o: Obs) -> ColType {
+    match o {
+        .Empty => .Null
+        .Bool => .Boolean
+        .IntPos => .Int64
+        .IntAny => .Int64
+        .Uint => .UInt64
+        .Float => .Float64
+        .Text => .Utf8
+    }
+}
+
+/// Parse `bytes` as an unsigned decimal integer (optional leading `+`), rejecting
+/// anything else or overflow.
+pub fn parse_u64_digits(bytes: [u8]) -> Option<u64> {
+    let n: u64 = bytes.len
+    if n == 0u64 { return .None }
+    let start: u64 = if bytes[0u64] == '+' { 1u64 } else { 0u64 }
+    if start >= n { return .None }
+    let v: u64 = 0u64
+    let i: u64 = start
+    while i < n {
+        let c: u8 = bytes[i]
+        if c < '0' || c > '9' { return .None }
+        let d: u64 = (c - '0').to_u64()
+        let m: u64 = v.checked_mul(10u64) catch { std.Overflow { .. } => return .None }
+        let a: u64 = m.checked_add(d) catch { std.Overflow { .. } => return .None }
+        v = a
+        i += 1u64
+    }
+    .Some(v)
+}
+
+/// Case-insensitive Boolean parse: `true` / `false` only.
+pub fn parse_bool_ci(bytes: [u8]) -> Option<bool> {
+    if bytes.len == 4u64 && std.bytes.eq_ignore_ascii_case(bytes, 0u64, 4u64, "true") { return .Some(true) }
+    if bytes.len == 5u64 && std.bytes.eq_ignore_ascii_case(bytes, 0u64, 5u64, "false") { return .Some(false) }
+    .None
+}
+
+@derive(Copy, Eq)
+priv enum IntProbe {
+    Ok
+    Overflow
+    Malformed
+}
+
+priv fn probe_i64(bytes: [u8]) -> IntProbe {
+    try {
+        let _ = std.num.parse_i64_bytes(bytes)?
+        .Ok
+    } catch {
+        std.Overflow { .. } => .Overflow
+        std.Malformed { .. } => .Malformed
+    }
+}
+
+/// Classify one non-null, non-empty field for type inference.
+pub fn classify(bytes: [u8]) -> Obs {
+    let n: u64 = bytes.len
+    // A zero-length value here is a quoted empty string, which is text.
+    if n == 0u64 { return .Text }
+    if parse_bool_ci(bytes) is .Some(_) { return .Bool }
+    let c0: u8 = bytes[0u64]
+    if c0 == '-' || c0 == '+' || (c0 >= '0' && c0 <= '9') {
+        let neg: bool = c0 == '-'
+        let p: IntProbe = probe_i64(bytes)
+        if p is .Ok {
+            if neg { return .IntAny } else { return .IntPos }
+        }
+        if p is .Overflow {
+            if !neg && parse_u64_digits(bytes) is .Some(_) { return .Uint }
+            return .Float
+        }
+    }
+    let fis: bool = try { let _ = std.num.parse_f64_bytes(bytes)?; true } catch { std.Malformed { .. } => false }
+    if fis { .Float } else { .Text }
+}
+
+/// True when `bytes` equals any configured `--null-marker`.
+pub fn matches_marker(bytes: [u8], markers: [str]) -> bool {
+    for m in markers {
+        let mb: [u8] = m
+        if bytes.eq(mb) { return true }
+    }
+    false
+}
+
+/// True when `bytes` equals any configured `--null-marker` (caller already knows markers
+/// are non-empty; kept for the inference hot path to skip the empty list upfront).
+priv fn matches_marker_opt(bytes: [u8], markers: Vec<str>, has_markers: bool) -> bool {
+    if !has_markers { return false }
+    matches_marker(bytes, markers)
+}
+
+/// Immutable view of one field and whether it is null according to `--null-marker` and
+/// the unquoted-empty rule. (Escaped fields are unescaped into `scratch` for inspection.)
+priv fn field_obs(sp: csv.FieldSpan, data: [u8], opts: csv.Options, markers: Vec<str>, has_markers: bool, mut scratch: std.bytes.Bytes) -> Obs {
+    if sp.quoting is .Escaped {
+        csv.unescape_into(data, opts, sp.start, sp.end, mut scratch)
+        if matches_marker_opt(scratch.view_of(), markers, has_markers) { return .Empty }
+        return classify(scratch.view_of())
+    }
+    if sp.quoting is .Plain && sp.start == sp.end { return .Empty }
+    let sl: [u8] = sp.slice(data)
+    if matches_marker_opt(sl, markers, has_markers) { return .Empty }
+    classify(sl)
+}
+
+/// Sample up to `infer_rows` data records starting at `(start_at, start_line)` and return
+/// the inferred column type for each of `ncols` columns.
+pub fn infer_types(
+    data: [u8],
+    start_at: u64,
+    start_line: u64,
+    opts: csv.Options,
+    ncols: u64,
+    infer_rows: u64,
+    markers: Vec<str>,
+) -> Vec<ColType> fails { AppError } {
+    let acc: Vec<Obs> = Vec.filled(ncols, Obs.Empty)
+    if infer_rows == 0u64 || ncols == 0u64 { return final_types(acc) }
+    let cur: csv.Cursor = csv.Cursor.new(start_at, start_line)
+    let spans: Vec<csv.FieldSpan> = Vec.with_capacity(ncols)
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    let has_markers: bool = markers.len() > 0u64
+    let seen: u64 = 0u64
+    while seen < infer_rows {
+        let ro: Option<csv.Row> = cur.next_row(data, opts, mut spans) catch { e => fail AppError.Csv { e } }
+        match ro {
+            .None => break
+            .Some(row) => {
+                if row.fields > 0u64 {
+                    let limit: u64 = if row.fields < ncols { row.fields } else { ncols }
+                    for c in 0u64..limit {
+                        let sp: csv.FieldSpan = spans[c]
+                        let o: Obs = field_obs(sp, data, opts, markers, has_markers, mut scratch)
+                        acc[c] = join(acc[c], o)
+                    }
+                    seen += 1u64
+                }
+            }
+        }
+    }
+    final_types(acc)
+}
+
+priv fn final_types(acc: Vec<Obs>) -> Vec<ColType> {
+    let out: Vec<ColType> = Vec.with_capacity(acc.len())
+    for o in acc {
+        out.push(final_type(o))
+    }
+    out
+}
+
+/// Resolve a type name from `-t` or `--schema` (case-insensitive; common aliases accepted).
+/// Grammar: `Null | Boolean | Int64 | UInt64 | Float64 | Utf8 | LargeUtf8 | Date32 |
+/// Timestamp(unit[, timezone]) | Decimal128(precision, scale) | Dictionary<Int32, Utf8>`.
+pub fn parse_type_name(s: str) -> Option<ColType> {
+    let t: view str = s.trim()
+    // Strip an optional outer prefix form like "Dictionary<Int32,Utf8>".
+    let open: u64 = t.find("<") catch { std.NotFound { .. } => 18446744073709551615u64 }
+    if open != 18446744073709551615u64 {
+        let base: view str = t[0u64..open].trim()
+        let tb: [u8] = t
+        let close: u64 = std.bytes.rfind_byte(tb, '>') ?? 18446744073709551615u64
+        if close == 18446744073709551615u64 || close < open {
+            return .None
+        }
+        let args: view str = t[open + 1u64..close].trim()
+        if std.text.eq_ignore_ascii_case(base, "dictionary") {
+            if parse_dict_args(args) { return .Some(.Dictionary) }
+        }
+        return .None
+    }
+    let paren: u64 = t.find("(") catch { std.NotFound { .. } => 18446744073709551615u64 }
+    if paren != 18446744073709551615u64 {
+        let tb: [u8] = t
+        let close: u64 = std.bytes.rfind_byte(tb, ')') ?? 18446744073709551615u64
+        if close == 18446744073709551615u64 || close <= paren { return .None }
+        let base: view str = t[0u64..paren].trim()
+        let args: view str = t[paren + 1u64..close].trim()
+        let tail: view str = t[close + 1u64..t.len()].trim()
+        if tail.len() != 0u64 { return .None }
+        if std.text.eq_ignore_ascii_case(base, "timestamp") {
+            return parse_timestamp_args(args)
+        }
+        if std.text.eq_ignore_ascii_case(base, "decimal128") || std.text.eq_ignore_ascii_case(base, "decimal") {
+            return parse_decimal_args(args)
+        }
+        return .None
+    }
+    if std.text.eq_ignore_ascii_case(t, "null") { return .Some(.Null) }
+    if std.text.eq_ignore_ascii_case(t, "boolean") || std.text.eq_ignore_ascii_case(t, "bool") { return .Some(.Boolean) }
+    if std.text.eq_ignore_ascii_case(t, "int64") || std.text.eq_ignore_ascii_case(t, "i64") { return .Some(.Int64) }
+    if std.text.eq_ignore_ascii_case(t, "uint64") || std.text.eq_ignore_ascii_case(t, "u64") { return .Some(.UInt64) }
+    if std.text.eq_ignore_ascii_case(t, "float64") || std.text.eq_ignore_ascii_case(t, "f64") { return .Some(.Float64) }
+    if std.text.eq_ignore_ascii_case(t, "utf8") || std.text.eq_ignore_ascii_case(t, "string") { return .Some(.Utf8) }
+    if std.text.eq_ignore_ascii_case(t, "largeutf8") || std.text.eq_ignore_ascii_case(t, "large_utf8") { return .Some(.LargeUtf8) }
+    if std.text.eq_ignore_ascii_case(t, "date32") || std.text.eq_ignore_ascii_case(t, "date") { return .Some(.Date32) }
+    if std.text.eq_ignore_ascii_case(t, "dictionary") { return .Some(.Dictionary) }
+    .None
+}
+
+/// `Timestamp(unit)` or `Timestamp(unit, timezone)`.
+priv fn parse_timestamp_args(args: str) -> Option<ColType> {
+    let comma: u64 = args.find(",") catch { std.NotFound { .. } => 18446744073709551615u64 }
+    if comma == 18446744073709551615u64 {
+        let .Some(unit) = parse_unit(args.trim()) else { return .None }
+        return .Some(.Timestamp { unit, tz: "" })
+    }
+    let u: view str = args[0u64..comma].trim()
+    let tz: view str = args[comma + 1u64..args.len()].trim()
+    let .Some(unit) = parse_unit(u) else { return .None }
+    if tz.len() == 0u64 || tz.len() > 64u64 { return .None }
+    // Reject a nested comma (more than two arguments).
+    let tz_has_comma: bool = try { let _ = tz.find(",")?; true } catch { std.NotFound { .. } => false }
+    if tz_has_comma { return .None }
+    .Some(.Timestamp { unit, tz: tz.to_owned() })
+}
+
+/// `Decimal128(precision, scale)` with precision 1..=38 and 0 <= scale <= precision.
+priv fn parse_decimal_args(args: str) -> Option<ColType> {
+    let comma: u64 = args.find(",") catch { std.NotFound { .. } => 18446744073709551615u64 }
+    if comma == 18446744073709551615u64 { return .None }
+    let p_txt: view str = args[0u64..comma].trim()
+    let s_txt: view str = args[comma + 1u64..args.len()].trim()
+    let s_has_comma: bool = try { let _ = s_txt.find(",")?; true } catch { std.NotFound { .. } => false }
+    if s_has_comma { return .None }
+    let .Some(p64) = parse_small_uint(p_txt) else { return .None }
+    let .Some(s64) = parse_small_int(s_txt) else { return .None }
+    if p64 < 1u64 || p64 > 38u64 { return .None }
+    if s64 < 0i64 || s64 > p64.to_i64() { return .None }
+    .Some(.Decimal128 { precision: p64.to_u8(), scale: s64.to_i8() })
+}
+
+/// `Dictionary<Int32, Utf8>` (the only supported dictionary form).
+priv fn parse_dict_args(args: str) -> bool {
+    let comma: u64 = args.find(",") catch { std.NotFound { .. } => 18446744073709551615u64 }
+    if comma == 18446744073709551615u64 { return false }
+    let k: view str = args[0u64..comma].trim()
+    let v: view str = args[comma + 1u64..args.len()].trim()
+    let k_ok: bool = std.text.eq_ignore_ascii_case(k, "int32") || std.text.eq_ignore_ascii_case(k, "i32")
+    let v_ok: bool = std.text.eq_ignore_ascii_case(v, "utf8") || std.text.eq_ignore_ascii_case(v, "string")
+    k_ok && v_ok
+}
+
+priv fn parse_small_uint(s: view str) -> Option<u64> {
+    if s.len() == 0u64 || s.len() > 9u64 { return .None }
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if c < '0' || c > '9' { return .None }
+        v = v * 10u64 + (c - '0').to_u64()
+        i += 1u64
+    }
+    .Some(v)
+}
+
+priv fn parse_small_int(s: view str) -> Option<i64> {
+    if s.len() == 0u64 || s.len() > 9u64 { return .None }
+    let neg: bool = s.byte(0u64) == '-'
+    let start: u64 = if neg { 1u64 } else { 0u64 }
+    if start >= s.len() { return .None }
+    let v: u64 = 0u64
+    let i: u64 = start
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if c < '0' || c > '9' { return .None }
+        v = v * 10u64 + (c - '0').to_u64()
+        i += 1u64
+    }
+    if neg { .Some(-(v.to_i64())) } else { .Some(v.to_i64()) }
+}
+
+/// Parse a type name or fail with a usage error naming the supported set.
+pub fn require_type_name(s: str) -> ColType fails { AppError } {
+    match parse_type_name(s) {
+        .Some(t) => t
+        .None => fail AppError.Usage {
+            msg: "unknown type \"${s}\" (supported: Null, Boolean, Int64, UInt64, Float64, Utf8, LargeUtf8, Date32, Timestamp(unit[,tz]), Decimal128(precision,scale), Dictionary<Int32,Utf8>)",
+        }
+    }
+}
+
+/// Parse `COL=TYPE` for `-t`.
+pub fn parse_override(s: str) -> TypeOverride fails { AppError } {
+    let eq: u64 = s.find("=") catch { std.NotFound { .. } => 18446744073709551615u64 }
+    if eq == 18446744073709551615u64 || eq == 0u64 || eq + 1u64 >= s.len() {
+        fail AppError.Usage { msg: "--type expects COL=TYPE, got \"$s\"" }
+    }
+    let col: view str = s[0u64..eq].trim()
+    let ty_text: view str = s[eq + 1u64..s.len()].trim()
+    if col.len() == 0u64 || ty_text.len() == 0u64 {
+        fail AppError.Usage { msg: "--type expects COL=TYPE, got \"$s\"" }
+    }
+    let ty: ColType = require_type_name(ty_text)?
+    TypeOverride { col: col.to_owned(), ty }
+}
+
+/// Parse `--schema` file text: one `name:TYPE` per line, `#` comments, blank lines ignored.
+/// Malformed lines, unknown types and duplicate names are schema errors (exit 4).
+pub fn parse_schema_text(text: str) -> Result<(Vec<str>, Vec<ColType>), AppError> {
+    let names: Vec<str> = []
+    let kinds: Vec<ColType> = []
+    for raw in text.split("\n") {
+        let line: view str = raw.trim()
+        if line.len() == 0u64 || line.starts_with("#") { continue }
+        let colon: u64 = line.find(":") catch { std.NotFound { .. } => 18446744073709551615u64 }
+        if colon == 18446744073709551615u64 || colon == 0u64 || colon + 1u64 >= line.len() {
+            return .Err(AppError.Type { msg: "schema line must be name:TYPE, got \"$line\"" })
+        }
+        let nm: view str = line[0u64..colon].trim()
+        let ty_text: view str = line[colon + 1u64..line.len()].trim()
+        if nm.len() == 0u64 || ty_text.len() == 0u64 {
+            return .Err(AppError.Type { msg: "schema line must be name:TYPE, got \"$line\"" })
+        }
+        let ty: ColType = match parse_type_name(ty_text) {
+            .Some(t) => t
+            .None => {
+                return .Err(AppError.Type { msg: "unknown type \"${ty_text}\" in schema (supported: Null, Boolean, Int64, UInt64, Float64, Utf8, LargeUtf8)" })
+            }
+        }
+        let owned: str = nm.to_owned()
+        for existing in names {
+            if existing == owned {
+                return .Err(AppError.Type { msg: "duplicate column \"${owned}\" in schema" })
+            }
+        }
+        names.push(owned)
+        kinds.push(ty)
+    }
+    .Ok((names, kinds))
+}
+
+/// Build the Arrow schema for resolved names and types (all columns nullable).
+/// A `Dictionary` column gets `dict_id = column index` (used by dictionary batches).
+pub fn schema_for(names: [str], kinds: [ColType]) -> arrow.Schema {
+    let fields: Vec<arrow.Field> = Vec.with_capacity(names.len())
+    for i in 0u64..names.len() {
+        if kinds[i] is .Dictionary {
+            fields.push(arrow.Field.new_dict(names[i], kinds[i].arrow_type(), true, i.to_i64()))
+        } else {
+            fields.push(arrow.Field.new(names[i], kinds[i].arrow_type(), true))
+        }
+    }
+    arrow.Schema.new(move fields)
+}
+
+/// Apply `-t` overrides to the resolved column types. `spec` is a column name or a
+/// 1-based column number.
+pub fn apply_overrides(mut kinds: Vec<ColType>, names: [str], overrides: Vec<TypeOverride>) fails { AppError } {
+    for i in 0u64..overrides.len() {
+        let idx: u64 = find_column(names, overrides[i].col)?
+        kinds[idx] = overrides[i].ty.clone()
+    }
+}
+
+priv fn find_column(names: [str], spec: str) -> u64 fails { AppError } {
+    for i in 0u64..names.len() {
+        if names[i] == spec { return i }
+    }
+    let num: Option<u64> = try {
+        .Some(std.num.parse_u64(spec)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None
+    }
+    if num is .Some(v) {
+        if v >= 1u64 && v <= names.len() { return v - 1u64 }
+    }
+    fail AppError.Usage { msg: "no column named \"$spec\" (use a column name or a 1-based column number)" }
+}

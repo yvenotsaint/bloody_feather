@@ -1,0 +1,208 @@
+namespace bloody_feather
+
+test "join lattice widens numerically and falls to text on mixes" {
+    // numeric widening
+    assert join(Obs.IntPos, Obs.IntPos) is .IntPos
+    assert join(Obs.IntPos, Obs.IntAny) is .IntAny
+    assert join(Obs.IntPos, Obs.Uint) is .Uint
+    assert join(Obs.Uint, Obs.Uint) is .Uint
+    assert join(Obs.IntAny, Obs.Uint) is .Float
+    assert join(Obs.Float, Obs.IntPos) is .Float
+    assert join(Obs.Float, Obs.Uint) is .Float
+    // bool only mixes with bool
+    assert join(Obs.Bool, Obs.Bool) is .Bool
+    assert join(Obs.Bool, Obs.IntPos) is .Text
+    assert join(Obs.IntPos, Obs.Bool) is .Text
+    // text absorbs everything, empty is neutral
+    assert join(Obs.Text, Obs.Float) is .Text
+    assert join(Obs.Empty, Obs.Uint) is .Uint
+    assert join(Obs.IntAny, Obs.Empty) is .IntAny
+    assert join(Obs.Empty, Obs.Empty) is .Empty
+}
+
+test "final_type maps observations to column types" {
+    assert final_type(Obs.Empty) is .Null
+    assert final_type(Obs.Bool) is .Boolean
+    assert final_type(Obs.IntPos) is .Int64
+    assert final_type(Obs.IntAny) is .Int64
+    assert final_type(Obs.Uint) is .UInt64
+    assert final_type(Obs.Float) is .Float64
+    assert final_type(Obs.Text) is .Utf8
+}
+
+test "classify recognizes each literal shape" {
+    assert classify(b"true") is .Bool
+    assert classify(b"FALSE") is .Bool
+    assert classify(b"True") is .Bool
+    assert classify(b"0") is .IntPos
+    assert classify(b"42") is .IntPos
+    assert classify(b"+7") is .IntPos
+    assert classify(b"-1") is .IntAny
+    assert classify(b"-9223372036854775808") is .IntAny
+    assert classify(b"9223372036854775807") is .IntPos
+    assert classify(b"9223372036854775808") is .Uint
+    assert classify(b"18446744073709551615") is .Uint
+    assert classify(b"1.5") is .Float
+    assert classify(b"-2.25e1") is .Float
+    assert classify(b"1e3") is .Float
+    assert classify(b"nan") is .Float
+    assert classify(b"inf") is .Float
+    assert classify(b"") is .Text
+    assert classify(b"hello") is .Text
+    assert classify(b"yes") is .Text
+    assert classify(b"12abc") is .Text
+    assert classify(b"1.2.3") is .Text
+    assert classify(b"-18446744073709551616") is .Float
+}
+
+test "parse_u64_digits accepts optional plus and rejects junk or overflow" {
+    assert parse_u64_digits(b"0") is .Some(0u64)
+    assert parse_u64_digits(b"18446744073709551615") is .Some(18446744073709551615u64)
+    assert parse_u64_digits(b"+42") is .Some(42u64)
+    assert parse_u64_digits(b"18446744073709551616") is .None
+    assert parse_u64_digits(b"-1") is .None
+    assert parse_u64_digits(b"") is .None
+    assert parse_u64_digits(b"+") is .None
+    assert parse_u64_digits(b"12x") is .None
+    assert parse_u64_digits(b" 1") is .None
+}
+
+test "parse_bool_ci is strictly true/false in any ASCII case" {
+    assert parse_bool_ci(b"true") is .Some(true)
+    assert parse_bool_ci(b"TrUe") is .Some(true)
+    assert parse_bool_ci(b"false") is .Some(false)
+    assert parse_bool_ci(b"FALSE") is .Some(false)
+    assert parse_bool_ci(b"1") is .None
+    assert parse_bool_ci(b"yes") is .None
+    assert parse_bool_ci(b"true ") is .None
+    assert parse_bool_ci(b"") is .None
+}
+
+test "parse_type_name and require_type_name" {
+    assert parse_type_name("int64") is .Some(.Int64)
+    assert parse_type_name("INT64") is .Some(.Int64)
+    assert parse_type_name("i64") is .Some(.Int64)
+    assert parse_type_name("u64") is .Some(.UInt64)
+    assert parse_type_name("uint64") is .Some(.UInt64)
+    assert parse_type_name("f64") is .Some(.Float64)
+    assert parse_type_name("double") is .None
+    assert parse_type_name("bool") is .Some(.Boolean)
+    assert parse_type_name("Boolean") is .Some(.Boolean)
+    assert parse_type_name("null") is .Some(.Null)
+    assert parse_type_name("string") is .Some(.Utf8)
+    assert parse_type_name("largeutf8") is .Some(.LargeUtf8)
+    assert parse_type_name("large_utf8") is .Some(.LargeUtf8)
+    assert parse_type_name("bogus") is .None
+    let ok = try { require_type_name("Int64")?; true } catch { AppError.Usage { .. } => false, _ => ? }
+    assert ok
+    // M3 types parse with their parameter grammar.
+    assert parse_type_name("Date32") is .Some(.Date32)
+    assert parse_type_name("date") is .Some(.Date32)
+    let ts = parse_type_name("Timestamp(ms)") ?? (fail AppError.Usage { msg: "x" })
+    assert ts is .Timestamp { .. }
+    match ts {
+        .Timestamp { unit, tz } => { assert unit is .Millisecond; assert tz == "" }
+        _ => assert false
+    }
+    let tstz = parse_type_name("Timestamp(us,UTC)") ?? (fail AppError.Usage { msg: "x" })
+    match tstz {
+        .Timestamp { unit, tz } => { assert unit is .Microsecond; assert tz == "UTC" }
+        _ => assert false
+    }
+    let dec = parse_type_name("Decimal128(18,2)") ?? (fail AppError.Usage { msg: "x" })
+    match dec {
+        .Decimal128 { precision, scale } => { assert precision == 18u8; assert scale == 2i8 }
+        _ => assert false
+    }
+    assert parse_type_name("Dictionary<Int32,Utf8>") is .Some(.Dictionary)
+    assert parse_type_name("Dictionary<Int32, Utf8>") is .Some(.Dictionary)
+    assert parse_type_name("Dictionary<Int64,Utf8>") is .None
+    assert parse_type_name("Timestamp(bogus)") is .None
+    assert parse_type_name("Timestamp(ms,UTC,extra)") is .None
+    assert parse_type_name("Decimal128(0,0)") is .None
+    assert parse_type_name("Decimal128(39,0)") is .None
+    assert parse_type_name("Decimal128(10,11)") is .None
+    assert parse_type_name("Decimal128(10,-1)") is .None
+    assert parse_type_name("Timestamp(ms") is .None
+    assert parse_type_name("Decimal128(10,2)junk") is .None
+    let unknown = try { require_type_name("Bogus")?; true } catch { AppError.Usage { .. } => false, _ => ? }
+    assert !unknown
+}
+
+test "parse_override reads COL=TYPE by name" {
+    let o = parse_override("amount=Float64") ?? (fail AppError.Usage { msg: "x" })
+    assert o.col == "amount"
+    assert o.ty is .Float64
+    let o2 = parse_override("1=Utf8") ?? (fail AppError.Usage { msg: "x" })
+    assert o2.col == "1"
+    assert o2.ty is .Utf8
+    let bad = try { parse_override("amount")?; true } catch { AppError.Usage { .. } => false, _ => ? }
+    assert !bad
+    let bad2 = try { parse_override("=Utf8")?; true } catch { AppError.Usage { .. } => false, _ => ? }
+    assert !bad2
+    let bad3 = try { parse_override("amount=Nope")?; true } catch { AppError.Usage { .. } => false, _ => ? }
+    assert !bad3
+}
+
+test "parse_schema_text reads names, types, comments, and rejects duplicates or junk" {
+    let r = parse_schema_text("# schema\nid:Int64\n\n name : Utf8 \namount:Float64\n")
+    match r {
+        .Ok(pair) => {
+            let (names, kinds) = pair
+            assert names.len() == 3u64
+            assert names[0] == "id"
+            assert names[1] == "name"
+            assert names[2] == "amount"
+            assert kinds[0] is .Int64
+            assert kinds[1] is .Utf8
+            assert kinds[2] is .Float64
+        }
+        .Err(_) => assert false
+    }
+    let dup = parse_schema_text("a:Int64\na:Utf8\n")
+    let dup_ok: bool = match dup { .Ok(_) => true, .Err(_) => false }
+    assert !dup_ok
+    let junk = parse_schema_text("nono\n")
+    let junk_ok: bool = match junk { .Ok(_) => true, .Err(_) => false }
+    assert !junk_ok
+    let badtype = parse_schema_text("a:Nope\n")
+    let bad_ok: bool = match badtype { .Ok(_) => true, .Err(_) => false }
+    assert !bad_ok
+}
+
+test "apply_overrides resolves by column name and 1-based number" {
+    let names: Vec<str> = ["a", "b", "c"]
+    let kinds: Vec<ColType> = [ColType.Utf8, ColType.Int64, ColType.Float64]
+    let ovs: Vec<TypeOverride> = [TypeOverride { col: "b", ty: ColType.Utf8 }, TypeOverride { col: "3", ty: ColType.Int64 }]
+    apply_overrides(mut kinds, names, ovs) ?? (fail AppError.Usage { msg: "x" })
+    assert kinds[0] is .Utf8
+    assert kinds[1] is .Utf8
+    assert kinds[2] is .Int64
+    let bad: Vec<TypeOverride> = [TypeOverride { col: "zzz", ty: ColType.Utf8 }]
+    let ok = try { apply_overrides(mut kinds, names, bad)?; true } catch { AppError.Usage { .. } => false, _ => ? }
+    assert !ok
+}
+
+test "infer_types samples records across columns" {
+    let opts: csv.Options = csv.Options { track_lines: false }
+    let data: [u8] = b"1,true,abc,,1.5\n2,FALSE,def,,2.5\n3,True,ghi,,3.5\n"
+    let kinds: Vec<ColType> = infer_types(data, 0u64, 1u64, opts, 5u64, 1024u64, []) ?? (fail AppError.Csv { e: csv.Error.UnclosedQuote { line: 1, offset: 0 } })
+    assert kinds[0] is .Int64
+    assert kinds[1] is .Boolean
+    assert kinds[2] is .Utf8
+    assert kinds[3] is .Null
+    assert kinds[4] is .Float64
+}
+
+test "infer_types honours sample limit and null markers" {
+    let opts: csv.Options = csv.Options { track_lines: false }
+    let data: [u8] = b"1,x\n2,y\n3,z\n"
+    let lim: Vec<ColType> = infer_types(data, 0u64, 1u64, opts, 2u64, 1u64, []) ?? (fail AppError.Csv { e: csv.Error.UnclosedQuote { line: 1, offset: 0 } })
+    assert lim[0] is .Int64
+    assert lim[1] is .Utf8
+    let data2: [u8] = b"NA,1\nNA,2\n"
+    let mk: Vec<str> = ["NA"]
+    let kinds2: Vec<ColType> = infer_types(data2, 0u64, 1u64, opts, 2u64, 1024u64, mk) ?? (fail AppError.Csv { e: csv.Error.UnclosedQuote { line: 1, offset: 0 } })
+    assert kinds2[0] is .Null
+    assert kinds2[1] is .Int64
+}

@@ -1,0 +1,220 @@
+namespace bloody_feather
+
+/// A byte range of the input holding at most `row_group_size` CSV records. Chunks are cut at
+/// record boundaries by `csv.index_rows_prefix`; each chunk yields at most one Arrow
+/// record batch, so the batch sequence does not depend on how many workers process chunks.
+@derive(Copy, Eq, Show)
+pub struct ChunkSpan {
+    pub start: u64
+    pub end: u64
+}
+
+/// Worker configuration captured (by value) by parallel chunk closures.
+@derive(Copy)
+pub struct ChunkCfg {
+    pub delimiter: u8 = ','
+    pub quote: u8 = '"'
+    pub strict_quotes: bool = false
+    pub strict: bool = false
+    pub has_markers: bool = false
+    /// Records per chunk; equals `--row-group-size`, so a chunk holds at most one batch.
+    pub row_group_size: u64 = 65_536u64
+    /// Optional body compression codec (`--compress`).
+    pub codec: Codec = Codec.None
+}
+
+/// Serialized Arrow IPC record-batch message produced by one chunk worker plus its
+/// `RecordBatch` header/body lengths for the file footer.
+pub struct ChunkPayload {
+    pub bytes: Vec<u8>
+    pub meta_len: u64
+    pub body_len: u64
+    pub rows: u64
+}
+
+/// Failure inside one chunk. Byte offsets are chunk-local and `Cell.row` is 1-based among
+/// the chunk's data rows; the caller translates to global coordinates in input order.
+@derive(Copy, Eq, Show)
+pub enum ChunkFail {
+    /// CSV syntax error reported relative to the chunk slice (line and offset local).
+    Csv { e: csv.Error }
+    /// Blank record while `--strict` is on; `at` is the chunk-local record offset.
+    Blank { at: u64 }
+    /// Record has more fields than there are columns.
+    TooMany { at: u64, fields: u64 }
+    /// Record has fewer fields than there are columns while `--strict` is on.
+    Short { at: u64, fields: u64 }
+    /// Cell value does not fit the resolved column type. `rows_before` is the number of
+    /// complete data rows already appended in this chunk (global row = preceding chunks' rows
+    /// + rows_before + 1).
+    Cell { rows_before: u64, col: u64, kind: CellErrKind }
+    /// Arrow array/batch/message construction failed.
+    Arrow { e: arrow.Error }
+    /// The worker could not map the input file.
+    Io { kind: std.sys.IoKind }
+}
+
+/// CSV options used by chunk workers: no routine line tracking (errors compute exact
+/// lines lazily inside `csv`, and the caller translates coordinates only on failure).
+pub fn ChunkCfg.csv_options(c: ChunkCfg) -> csv.Options {
+    csv.Options {
+        delimiter: c.delimiter,
+        quote: c.quote,
+        strict_quotes: c.strict_quotes,
+        track_lines: false,
+    }
+}
+
+/// Per-chunk conversion state driven by `csv.scan_rows` (a zero-allocation batched SIMD
+/// pass): builders, unescape scratch, and the first failure encountered. `on_row` cannot
+/// fail, so it records the failure and ignores later rows; the caller turns it into
+/// `ChunkFail` after the scan stops.
+struct ChunkSink {
+    priv builders: Vec<ColBuild>
+    priv scratch: std.bytes.Bytes
+    priv opts: csv.Options
+    priv markers: Vec<str>
+    priv has_markers: bool
+    priv strict: bool
+    priv ncols: u64
+    priv rows: u64
+    priv prev_next: u64
+    priv failed: bool
+    priv fail: ChunkFail
+}
+
+impl csv.RowSink for ChunkSink {
+    fn on_row(mut s: ChunkSink, data: [u8], _opts: csv.Options, row: csv.Row, fields: [csv.FieldSpan]) {
+        if s.failed { return }
+        let at: u64 = s.prev_next
+        s.prev_next = row.next
+        if row.fields == 0u64 {
+            if s.strict {
+                s.failed = true
+                s.fail = ChunkFail.Blank { at }
+            }
+            return
+        }
+        if row.fields > s.ncols {
+            s.failed = true
+            s.fail = ChunkFail.TooMany { at, fields: row.fields }
+            return
+        }
+        if row.fields < s.ncols && s.strict {
+            s.failed = true
+            s.fail = ChunkFail.Short { at, fields: row.fields }
+            return
+        }
+        let nf: u64 = row.fields
+        let c: u64 = 0u64
+        while c < s.ncols {
+            if c < nf {
+                let sp: csv.FieldSpan = fields[c]
+                // Spans are valid bounds into `data`; slice directly instead of the clamped helper.
+                let sl: [u8] = data[sp.start..sp.end]
+                if sp.quoting is .Plain {
+                    if sp.start == sp.end {
+                        s.builders[c].push_null()
+                    } else if s.has_markers && matches_marker(sl, s.markers) {
+                        s.builders[c].push_null()
+                    } else {
+                        s.builders[c].push_value(sl) catch { kind => {
+                            s.failed = true
+                            s.fail = ChunkFail.Cell { rows_before: s.rows, col: c, kind }
+                        } }
+                    }
+                } else if sp.quoting is .Escaped {
+                    csv.unescape_into(data, s.opts, sp.start, sp.end, mut s.scratch)
+                    let usl: [u8] = s.scratch.view_of()
+                    if s.has_markers && matches_marker(usl, s.markers) {
+                        s.builders[c].push_null()
+                    } else {
+                        s.builders[c].push_value(usl) catch { kind => {
+                            s.failed = true
+                            s.fail = ChunkFail.Cell { rows_before: s.rows, col: c, kind }
+                        } }
+                    }
+                } else {
+                    if s.has_markers && matches_marker(sl, s.markers) {
+                        s.builders[c].push_null()
+                    } else {
+                        s.builders[c].push_value(sl) catch { kind => {
+                            s.failed = true
+                            s.fail = ChunkFail.Cell { rows_before: s.rows, col: c, kind }
+                        } }
+                    }
+                }
+            } else {
+                s.builders[c].push_null()
+            }
+            if s.failed { return }
+            c += 1u64
+        }
+        s.rows += 1u64
+    }
+}
+
+/// Convert one chunk slice into at most one serialized IPC RecordBatch message. Pure apart
+/// from reading `data` and the borrowed name/type lists, so it runs on any worker thread.
+pub fn process_chunk(
+    span: ChunkSpan,
+    data: [u8],
+    kinds: [ColType],
+    markers: [str],
+    dicts: [DictTable],
+    cfg: ChunkCfg,
+) -> Result<ChunkPayload, ChunkFail> {
+    let chunk: [u8] = data[span.start..span.end]
+    let r: Result<ChunkPayload, ChunkFail> = try {
+        .Ok(process_chunk_inner(chunk, kinds, markers, dicts, cfg)?)
+    } catch {
+        e => .Err(e)
+    }
+    r
+}
+
+priv fn process_chunk_inner(
+    chunk: [u8],
+    kinds: [ColType],
+    markers: [str],
+    dicts: [DictTable],
+    cfg: ChunkCfg,
+) -> ChunkPayload fails { ChunkFail } {
+    let opts: csv.Options = cfg.csv_options()
+    let ncols: u64 = kinds.len()
+    if ncols == 0u64 || chunk.len() == 0u64 {
+        return ChunkPayload { bytes: [], meta_len: 0u64, body_len: 0u64, rows: 0u64 }
+    }
+    // Estimate the per-column string share from the chunk size instead of reserving the whole
+    // chunk for every string column: text columns are typically 2-4x narrower than the row.
+    let nk: u64 = if kinds.len() > 0u64 { kinds.len() } else { 1u64 }
+    let share: u64 = chunk.len() / nk * 2u64
+    let data_cap: u64 = if share > 4096u64 { share } else { 4096u64 }
+    let builders: Vec<ColBuild> = new_builders(kinds, cfg.row_group_size, data_cap, dicts)
+    let sink: ChunkSink = ChunkSink {
+        builders: move builders,
+        scratch: std.bytes.Bytes.new(),
+        opts,
+        markers: markers.to_vec(),
+        has_markers: cfg.has_markers,
+        strict: cfg.strict,
+        ncols,
+        rows: 0u64,
+        prev_next: 0u64,
+        failed: false,
+        fail: ChunkFail.Io { kind: .Invalid },
+    }
+    let _ = csv.scan_rows(chunk, opts, mut sink) catch { e => fail ChunkFail.Csv { e } }
+    if sink.failed { fail sink.fail }
+    let rows: u64 = sink.rows
+    if rows == 0u64 {
+        return ChunkPayload { bytes: [], meta_len: 0u64, body_len: 0u64, rows: 0u64 }
+    }
+    let raw: Vec<RawCol> = Vec.with_capacity(sink.builders.len())
+    let builders: Vec<ColBuild> = sink.builders
+    for b in move builders {
+        raw.push(ColBuild.to_raw(move b) catch { e => fail ChunkFail.Arrow { e } })
+    }
+    let msg: MsgBytes = write_record_batch_msg(raw.view_of(), rows, cfg.codec)
+    ChunkPayload { bytes: msg.bytes, meta_len: msg.meta_len, body_len: msg.body_len, rows }
+}

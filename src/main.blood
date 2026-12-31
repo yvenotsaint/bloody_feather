@@ -1,0 +1,96 @@
+namespace bloody_feather
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Threads, std.os.Libc } {
+    let args: Vec<str> = std.os.args()
+    let parsed: Result<Cli, AppError> = try { .Ok(Cli.parse(args)?) } catch { e => .Err(e) }
+    match parsed {
+        .Err(e) => {
+            std.sys.Stdio.eprintln(e.message())
+            e.exit_code()
+        }
+        .Ok(cli) => {
+            if cli.help {
+                std.sys.Stdio.write_out(help_text()) catch { std.sys.IoError { .. } => return 1u8 }
+                0u8
+            } else if cli.version {
+                std.sys.Stdio.write_out("bloody_feather ${VERSION}\n") catch { std.sys.IoError { .. } => return 1u8 }
+                0u8
+            } else {
+                run_convert(cli)
+            }
+        }
+    }
+}
+
+priv fn run_convert(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Threads, std.os.Libc } {
+    let started: u64 = std.perf.now_ns()
+    let mut_names: Vec<str> = []
+    let mut_kinds: Vec<ColType> = []
+    if cli.schema_path.len() > 0u64 {
+        let text: str = std.sys.Fs.read_text(cli.schema_path) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("cannot read --schema file: ${cli.schema_path}")
+                return 1u8
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("--schema file is not valid UTF-8: ${cli.schema_path}")
+                return 2u8
+            }
+        }
+        let parsed: Result<(Vec<str>, Vec<ColType>), AppError> = parse_schema_text(text)
+        match parsed {
+            .Ok(pair) => {
+                let (sn, sk) = pair
+                mut_names = sn
+                mut_kinds = sk
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln(e.message())
+                return e.exit_code()
+            }
+        }
+    }
+    let conv: ConvOpts = ConvOpts {
+        delimiter: cli.delimiter,
+        quote: cli.quote,
+        keep_bom: cli.keep_bom,
+        no_headers: cli.no_headers,
+        names: cli.names.clone(),
+        row_group_size: cli.row_group_size,
+        strict: cli.strict,
+        infer_rows: cli.infer_rows,
+        type_overrides: cli.type_overrides.clone(),
+        null_markers: cli.null_markers.clone(),
+        schema_names: mut_names,
+        schema_kinds: mut_kinds,
+        threads: cli.threads,
+        memory_budget: cli.memory_budget,
+        codec: cli.codec,
+    }
+    let r: Result<Stats, AppError> = convert_file(cli.input, cli.output, conv, cli.force, cli.durable)
+    match r {
+        .Err(e) => {
+            std.sys.Stdio.eprintln(e.message())
+            e.exit_code()
+        }
+        .Ok(stats) => {
+            let elapsed_ns: u64 = std.perf.now_ns() - started
+            let elapsed_us: u64 = elapsed_ns / 1000u64
+            if cli.stats {
+                let line: str = stats_json(cli.input, cli.output, stats, elapsed_us)
+                std.sys.Stdio.eprintln(line)
+            }
+            if !cli.quiet {
+                let ms: f64 = elapsed_ns.to_f64() / 1_000_000.0
+                std.sys.Stdio.eprintln(
+                    "bloody_feather: wrote ${cli.output}: ${stats.rows} rows, ${stats.cols} columns, ${stats.batches} batches, ${stats.output_bytes} bytes in ${ms} ms"
+                )
+            }
+            0u8
+        }
+    }
+}
+
+priv fn stats_json(input: str, output: str, stats: Stats, elapsed_us: u64) -> str {
+    "{\"input\":\"${input}\",\"output\":\"${output}\",\"rows\":${stats.rows},\"columns\":${stats.cols},\"batches\":${stats.batches},\"chunks\":${stats.chunks},\"threads\":${stats.threads},\"input_bytes\":${stats.input_bytes},\"output_bytes\":${stats.output_bytes},\"elapsed_us\":${elapsed_us}}"
+}

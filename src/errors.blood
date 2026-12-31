@@ -1,0 +1,74 @@
+namespace bloody_feather
+
+/// Top-level failure for the bloody_feather CLI. `exit_code` maps each case to the
+/// process exit status documented in SPEC.md §2.3.
+pub enum AppError {
+    /// Filesystem failure (mmap, open, write, commit).
+    Io { e: std.sys.IoError }
+    /// CSV syntax error reported by the `csv` package, with line and byte offset.
+    Csv { e: csv.Error }
+    /// Arrow encoding failure.
+    Arrow { e: arrow.Error }
+    /// Command-line usage error.
+    Usage { msg: str }
+    /// CSV input shape error: blank line in strict mode, ragged row, empty input.
+    Shape { line: u64, msg: str }
+    /// Type or schema error (for example a column name that is not valid UTF-8, or the
+    /// Arrow Utf8 2 GiB offset ceiling).
+    Type { msg: str }
+    /// Input/output path problem that is not a raw OS error.
+    Input { msg: str }
+    /// Refused to overwrite an existing output without --force.
+    OutputExists { path: str }
+}
+
+/// Process exit code for a failure: 1 I/O, 2 usage, 3 malformed CSV, 4 type/schema, 5 exists.
+pub fn AppError.exit_code(e: AppError) -> u8 {
+    match e {
+        .Io { .. } => 1u8
+        .Input { .. } => 1u8
+        .Usage { .. } => 2u8
+        .Csv { .. } => 3u8
+        .Shape { .. } => 3u8
+        .Arrow { .. } => 4u8
+        .Type { .. } => 4u8
+        .OutputExists { .. } => 5u8
+    }
+}
+
+/// One-line human message for stderr.
+pub fn AppError.message(e: AppError) -> str {
+    match e {
+        .Io { e: ie } => "io error: ${ie.path}: ${std.sys.IoKind.message(ie.kind)}"
+        .Input { msg } => "input error: $msg"
+        .Usage { msg } => "usage error: $msg"
+        .Csv { e: ce } => {
+            let (line, offset): (u64, u64) = csv_line_offset(ce)
+            "csv error at line ${line}, byte ${offset}: ${csv_kind_name(ce)}"
+        }
+        .Shape { line, msg } => "input error at line ${line}: $msg"
+        .Arrow { e: ae } => "arrow error: $ae"
+        .Type { msg } => "type error: $msg"
+        .OutputExists { path } => "output already exists: ${path} (pass --force to overwrite)"
+    }
+}
+
+priv fn csv_line_offset(e: csv.Error) -> (u64, u64) {
+    match e {
+        .UnclosedQuote { line, offset } => (line, offset)
+        .BareQuote { line, offset } => (line, offset)
+        .TrailingAfterQuote { line, offset } => (line, offset)
+        .FieldTooLarge { line, offset } => (line, offset)
+        .TooManyFields { line, offset } => (line, offset)
+    }
+}
+
+priv fn csv_kind_name(e: csv.Error) -> str {
+    match e {
+        .UnclosedQuote { .. } => "unclosed quoted field"
+        .BareQuote { .. } => "bare quote in unquoted field"
+        .TrailingAfterQuote { .. } => "text after closing quote"
+        .FieldTooLarge { .. } => "field exceeds 16 MiB"
+        .TooManyFields { .. } => "record exceeds 65536 fields"
+    }
+}

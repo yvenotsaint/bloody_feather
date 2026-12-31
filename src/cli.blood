@@ -1,0 +1,403 @@
+namespace bloody_feather
+
+/// Program version, mirrored in package.blood.
+pub const VERSION: str = "0.6.0"
+
+/// Parsed command-line options for one conversion run.
+pub struct Cli {
+    pub input: str = ""
+    pub output: str = ""
+    pub delimiter: u8 = ','
+    pub quote: u8 = '"'
+    pub no_headers: bool = false
+    pub names: Vec<str> = []
+    pub row_group_size: u64 = 65_536u64
+    pub force: bool = false
+    pub quiet: bool = false
+    pub stats: bool = false
+    pub durable: bool = false
+    pub keep_bom: bool = false
+    pub strict: bool = false
+    pub infer_rows: u64 = 1024u64
+    pub threads: u64 = 0u64
+    pub memory_budget: u64 = 536_870_912u64
+    pub type_overrides: Vec<TypeOverride> = []
+    pub schema_path: str = ""
+    pub null_markers: Vec<str> = []
+    pub codec: Codec = Codec.None
+    pub help: bool = false
+    pub version: bool = false
+}
+
+pub fn Cli.default() -> Cli {
+    Cli {
+        input: "",
+        output: "",
+        delimiter: ',',
+        quote: '"',
+        no_headers: false,
+        names: [],
+        row_group_size: 65_536u64,
+        force: false,
+        quiet: false,
+        stats: false,
+        durable: false,
+        keep_bom: false,
+        strict: false,
+        infer_rows: 1024u64,
+        threads: 0u64,
+        memory_budget: 536_870_912u64,
+        type_overrides: [],
+        schema_path: "",
+        null_markers: [],
+        codec: Codec.None,
+        help: false,
+        version: false,
+    }
+}
+
+pub fn help_text() -> str {
+    """
+    bloody_feather ${VERSION} — convert CSV/TSV to an Apache Arrow IPC file (Feather v2)
+
+    Usage:
+      bloody_feather [OPTIONS] <INPUT.csv> [OUTPUT.feather]
+      OUTPUT defaults to INPUT with a .feather extension.
+
+    CSV options:
+      -d, --delimiter CHAR      field delimiter (default ',')
+      -q, --quote CHAR          quote character (default '"')
+          --tsv                 shorthand for a tab delimiter
+      -H, --no-headers          first row is data; columns are named column_1..column_N
+          --names a,b,c         explicit column names (first row stays data)
+          --strict              reject blank lines, ragged rows and bare quotes
+          --keep-bom            keep a leading UTF-8 BOM as data (default: strip)
+          --row-group-size N    rows per record batch (default 65536)
+
+    Performance:
+      -j, --threads N           worker threads (0 = auto: online CPUs, capped at 32;
+                                default 0; 1 = serial)
+          --memory-budget BYTES cap in-flight chunk working memory (default 512M;
+                                minimum 8M; K/M/G suffixes allowed)
+
+    Type inference:
+          --infer-rows N        rows sampled for type inference (default 1024; 0 = all Utf8)
+          -t, --type COL=TYPE   override a column type (repeatable; COL is a name or
+                                1-based number). TYPE is one of:
+                                  Null, Boolean, Int64, UInt64, Float64, Utf8, LargeUtf8,
+                                  Date32,
+                                  Timestamp(s|ms|us|ns[, timezone]),
+                                  Decimal128(precision, scale),
+                                  Dictionary<Int32, Utf8>
+          --schema FILE         column schema file, one name:TYPE per line
+          --null-marker STR     extra text treated as null (repeatable; empty is always null)
+
+    Output options:
+          --compress CODEC      compress record-batch body buffers: zstd or lz4 (default: none)
+          --force               overwrite OUTPUT when it exists
+          --durable             fsync output and parent directory before exit
+          --stats               print JSON statistics to stderr
+          --quiet               suppress the summary line
+
+    I/O:
+      INPUT or OUTPUT may be "-": stdin is spooled to a scratch file and read;
+      stdout receives the Feather file directly.
+
+    Other:
+      -h, --help                show this help
+      -V, --version             show version
+
+    Exit codes: 0 ok, 1 I/O, 2 usage, 3 malformed CSV, 4 type/schema, 5 output exists.
+    """
+}
+
+/// Parse CLI arguments (`std.os.args()` excludes the program name).
+pub fn Cli.parse(args: Vec<str>) -> Cli fails { AppError } {
+    let cli: Cli = Cli.default()
+    let i: u64 = 0u64
+    let after_dash: bool = false
+    while i < args.len() {
+        let arg: str = args[i].clone()
+        if after_dash {
+            cli.add_positional(arg)?
+            i += 1u64
+        } else if arg == "--" {
+            after_dash = true
+            i += 1u64
+        } else if arg == "-h" || arg == "--help" {
+            cli.help = true
+            i += 1u64
+        } else if arg == "-V" || arg == "--version" {
+            cli.version = true
+            i += 1u64
+        } else if arg == "--tsv" {
+            cli.delimiter = '\t'
+            i += 1u64
+        } else if arg == "-H" || arg == "--no-headers" {
+            cli.no_headers = true
+            i += 1u64
+        } else if arg == "--force" {
+            cli.force = true
+            i += 1u64
+        } else if arg == "--quiet" {
+            cli.quiet = true
+            i += 1u64
+        } else if arg == "--stats" {
+            cli.stats = true
+            i += 1u64
+        } else if arg == "--durable" {
+            cli.durable = true
+            i += 1u64
+        } else if arg == "--keep-bom" {
+            cli.keep_bom = true
+            i += 1u64
+        } else if arg == "--strict" {
+            cli.strict = true
+            i += 1u64
+        } else if arg == "-d" || arg == "--delimiter" {
+            let v: str = take_value(args, i, arg)?
+            cli.delimiter = parse_char_byte(v, arc_delimiter())?
+            i += 2u64
+        } else if arg.starts_with("--delimiter=") {
+            cli.delimiter = parse_char_byte(arg[12u64..], arc_delimiter())?
+            i += 1u64
+        } else if arg == "-q" || arg == "--quote" {
+            let v: str = take_value(args, i, arg)?
+            cli.quote = parse_char_byte(v, arc_quote())?
+            i += 2u64
+        } else if arg.starts_with("--quote=") {
+            cli.quote = parse_char_byte(arg[8u64..], arc_quote())?
+            i += 1u64
+        } else if arg == "--names" {
+            let v: str = take_value(args, i, arg)?
+            cli.names = split_owned(v, ',')
+            i += 2u64
+        } else if arg.starts_with("--names=") {
+            cli.names = split_owned(arg[8u64..], ',')
+            i += 1u64
+        } else if arg == "--row-group-size" {
+            let v: str = take_value(args, i, arg)?
+            cli.row_group_size = parse_row_group(v)?
+            i += 2u64
+        } else if arg.starts_with("--row-group-size=") {
+            cli.row_group_size = parse_row_group(arg[17u64..])?
+            i += 1u64
+        } else if arg == "--compress" {
+            let v: str = take_value(args, i, arg)?
+            cli.codec = parse_compress(v)?
+            i += 2u64
+        } else if arg.starts_with("--compress=") {
+            cli.codec = parse_compress(arg[11u64..])?
+            i += 1u64
+        } else if arg == "--infer-rows" {
+            let v: str = take_value(args, i, arg)?
+            cli.infer_rows = parse_infer_rows(v)?
+            i += 2u64
+        } else if arg.starts_with("--infer-rows=") {
+            cli.infer_rows = parse_infer_rows(arg[13u64..])?
+            i += 1u64
+        } else if arg == "-t" || arg == "--type" {
+            let v: str = take_value(args, i, arg)?
+            cli.type_overrides.push(parse_override(v)?)
+            i += 2u64
+        } else if arg.starts_with("--type=") {
+            cli.type_overrides.push(parse_override(arg[7u64..])?)
+            i += 1u64
+        } else if arg == "--schema" {
+            let v: str = take_value(args, i, arg)?
+            cli.schema_path = v
+            i += 2u64
+        } else if arg.starts_with("--schema=") {
+            cli.schema_path = arg[9u64..].clone()
+            i += 1u64
+        } else if arg == "--null-marker" {
+            let v: str = take_value(args, i, arg)?
+            cli.null_markers.push(v)
+            i += 2u64
+        } else if arg.starts_with("--null-marker=") {
+            cli.null_markers.push(arg[14u64..].clone())
+            i += 1u64
+        } else if arg == "-j" || arg == "--threads" {
+            let v: str = take_value(args, i, arg)?
+            cli.threads = parse_threads(v)?
+            i += 2u64
+        } else if arg.starts_with("--threads=") {
+            cli.threads = parse_threads(arg[10u64..])?
+            i += 1u64
+        } else if arg == "--memory-budget" {
+            let v: str = take_value(args, i, arg)?
+            cli.memory_budget = parse_memory_budget(v)?
+            i += 2u64
+        } else if arg.starts_with("--memory-budget=") {
+            cli.memory_budget = parse_memory_budget(arg[16u64..])?
+            i += 1u64
+        } else if arg.starts_with("-") && arg.len() > 1u64 {
+            fail AppError.Usage { msg: "unknown option: $arg (run with --help for usage)" }
+        } else {
+            cli.add_positional(arg)?
+            i += 1u64
+        }
+    }
+    if cli.help || cli.version {
+        return cli
+    }
+    cli.validate()?
+    cli
+}
+
+/// Split `s` on single-byte `sep`, returning owned pieces (byte loop, no borrowed views escape).
+pub fn split_owned(s: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = s
+    let n: u64 = b.len
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if b[i] == sep {
+            out.push(std.text.from_utf8_slice(b[start..i]) ?? "")
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out.push(std.text.from_utf8_slice(b[start..n]) ?? "")
+    out
+}
+
+priv fn arc_delimiter() -> str { "delimiter" }
+
+priv fn arc_quote() -> str { "quote" }
+
+priv fn take_value(args: Vec<str>, i: u64, flag: str) -> str fails { AppError } {
+    if i + 1u64 >= args.len() {
+        fail AppError.Usage { msg: "$flag requires a value" }
+    }
+    args[i + 1u64].clone()
+}
+
+/// Parse `--compress`: `zstd`, `lz4`, or `none`.
+priv fn parse_compress(s: str) -> Codec fails { AppError } {
+    if std.text.eq_ignore_ascii_case(s, "zstd") { return .Zstd }
+    if std.text.eq_ignore_ascii_case(s, "lz4") || std.text.eq_ignore_ascii_case(s, "lz4_frame") { return .Lz4 }
+    if std.text.eq_ignore_ascii_case(s, "none") { return .None }
+    fail AppError.Usage { msg: "unknown --compress codec \"$s\" (supported: zstd, lz4, none)" }
+}
+
+priv fn parse_row_group(s: str) -> u64 fails { AppError } {
+    let v: u64 = std.num.parse_u64(s) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail AppError.Usage { msg: "invalid --row-group-size: \"$s\"" }
+    }
+    if v == 0u64 || v > 1_048_576u64 {
+        fail AppError.Usage { msg: "--row-group-size must be between 1 and 1048576, got $v" }
+    }
+    v
+}
+
+priv fn parse_infer_rows(s: str) -> u64 fails { AppError } {
+    let v: u64 = std.num.parse_u64(s) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail AppError.Usage { msg: "invalid --infer-rows: \"$s\"" }
+    }
+    if v > 10_000_000u64 {
+        fail AppError.Usage { msg: "--infer-rows must be at most 10000000, got $v" }
+    }
+    v
+}
+
+priv fn parse_threads(s: str) -> u64 fails { AppError } {
+    let v: u64 = std.num.parse_u64(s) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail AppError.Usage { msg: "invalid --threads: \"$s\" (expected 0 for auto, or 1..64)" }
+    }
+    if v > 64u64 {
+        fail AppError.Usage { msg: "--threads must be 0 (auto) or 1..64, got $v" }
+    }
+    v
+}
+
+/// Parse a byte size: plain digits, optional binary suffix `K`, `M` or `G`.
+priv fn parse_memory_budget(s: str) -> u64 fails { AppError } {
+    let bad = AppError.Usage { msg: "invalid --memory-budget: \"$s\" (expected bytes, optionally with K/M/G suffix)" }
+    let b: [u8] = s
+    if b.len == 0u64 { fail bad }
+    let last: u8 = b[b.len - 1u64]
+    let mult: u64 = match last {
+        'k' | 'K' => 1024u64
+        'm' | 'M' => 1_048_576u64
+        'g' | 'G' => 1_073_741_824u64
+        _ => 1u64
+    }
+    let digits_len: u64 = if mult == 1u64 { b.len } else { b.len - 1u64 }
+    if digits_len == 0u64 { fail bad }
+    let base: u64 = match parse_u64_digits(b[0u64..digits_len]) {
+        .Some(v) => v
+        .None => fail bad
+    }
+    let total: u64 = base.checked_mul(mult) catch { std.Overflow { .. } => fail bad }
+    if total < 8_388_608u64 {
+        fail AppError.Usage { msg: "--memory-budget must be at least 8M (8388608 bytes), got $total" }
+    }
+    total
+}
+
+/// Parse a delimiter/quote option: one byte, or the two-character sequence `\\t` for tab.
+priv fn parse_char_byte(s: str, what: str) -> u8 fails { AppError } {
+    if s == r"\t" {
+        return '\t'
+    }
+    if s.len() != 1u64 {
+        fail AppError.Usage { msg: "expected a single-byte $what, got \"$s\"" }
+    }
+    s.byte(0u64)
+}
+
+priv fn Cli.add_positional(mut c: Cli, arg: str) fails { AppError } {
+    if c.input.len() == 0u64 {
+        c.input = arg.clone()
+    } else if c.output.len() == 0u64 {
+        c.output = arg.clone()
+    } else {
+        fail AppError.Usage { msg: "too many operands: \"$arg\" (run with --help for usage)" }
+    }
+}
+
+priv fn Cli.validate(mut c: Cli) fails { AppError } {
+    if c.input.len() == 0u64 {
+        fail AppError.Usage { msg: "missing INPUT.csv (run with --help for usage)" }
+    }
+    if c.input == "-" && c.keep_bom {
+        fail AppError.Usage { msg: "--keep-bom cannot be combined with stdin input" }
+    }
+    if c.no_headers && c.names.len() > 0u64 {
+        fail AppError.Usage { msg: "--names and -H/--no-headers cannot be combined" }
+    }
+    if c.delimiter == '\n' || c.delimiter == '\r' {
+        fail AppError.Usage { msg: "delimiter cannot be a line break" }
+    }
+    if c.quote == '\n' || c.quote == '\r' {
+        fail AppError.Usage { msg: "quote cannot be a line break" }
+    }
+    if c.delimiter == c.quote {
+        fail AppError.Usage { msg: "delimiter and quote must differ" }
+    }
+    if c.output.len() == 0u64 {
+        if c.input == "-" {
+            fail AppError.Usage { msg: "stdin input needs an explicit OUTPUT path (or '-' for stdout)" }
+        }
+        c.output = derive_output(c.input)
+    }
+    if c.output == "-" && c.stats {
+        // stats go to stderr, so stdout binary output is still fine
+    }
+    if c.output == c.input && c.input != "-" {
+        fail AppError.Usage { msg: "OUTPUT must differ from INPUT" }
+    }
+}
+
+/// `dir/name.csv` -> `dir/name.feather`; `name.tsv` -> `name.feather`; otherwise append `.feather`.
+pub fn derive_output(input: str) -> str {
+    let n: u64 = input.len()
+    if (input.ends_with(".csv") || input.ends_with(".tsv")) && n > 4u64 {
+        let stem: view str = input[0u64..n - 4u64]
+        "${stem}.feather"
+    } else {
+        "${input}.feather"
+    }
+}

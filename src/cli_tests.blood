@@ -1,0 +1,155 @@
+namespace bloody_feather
+
+test "derive_output drops csv/tsv suffix and appends feather otherwise" {
+    assert derive_output("data.csv") == "data.feather"
+    assert derive_output("dir/data.tsv") == "dir/data.feather"
+    assert derive_output("data.txt") == "data.txt.feather"
+    assert derive_output("a.b.c") == "a.b.c.feather"
+}
+
+test "parse defaults" {
+    let c = Cli.parse(["in.csv"]) ?? (fail AppError.Usage { msg: "parse failed" })
+    assert c.input == "in.csv"
+    assert c.output == "in.feather"
+    assert c.delimiter == ','
+    assert c.quote == '"'
+    assert c.row_group_size == 65_536u64
+    assert !c.no_headers
+    assert !c.force
+    assert c.names.len() == 0u64
+}
+
+test "parse explicit output and flags" {
+    let c = Cli.parse(["in.csv", "out.feather", "--tsv", "-H", "--force", "--quiet", "--stats", "--durable", "--keep-bom", "--strict", "--row-group-size", "10"]) ?? (fail AppError.Usage { msg: "parse failed" })
+    assert c.output == "out.feather"
+    assert c.delimiter == '\t'
+    assert c.no_headers
+    assert c.force
+    assert c.quiet
+    assert c.stats
+    assert c.durable
+    assert c.keep_bom
+    assert c.strict
+    assert c.row_group_size == 10u64
+}
+
+test "parse delimiter/quote and equals forms" {
+    let a = Cli.parse(["in.csv", "-d", ";", "-q", "'"]) ?? (fail AppError.Usage { msg: "parse failed" })
+    assert a.delimiter == ';'
+    assert a.quote == '\''
+    let b = Cli.parse(["in.csv", "--delimiter=|", "--quote=~", "--names=a,b,c"]) ?? (fail AppError.Usage { msg: "parse failed" })
+    assert b.delimiter == '|'
+    assert b.quote == '~'
+    assert b.names.len() == 3u64
+    assert b.names[1] == "b"
+    let t = Cli.parse(["in.csv", "-d", r"\t"]) ?? (fail AppError.Usage { msg: "parse failed" })
+    assert t.delimiter == '\t'
+}
+
+test "parse rejects bad usage" {
+    let r1 = try { Cli.parse([])?; true } catch { AppError.Usage { .. } => false, _ => ? }
+    assert !r1
+    let r2 = try { Cli.parse(["in.csv", "--nope"])?; true } catch { AppError.Usage { .. } => false, _ => ? }
+    assert !r2
+    let r3 = try { Cli.parse(["in.csv", "-d"])?; true } catch { AppError.Usage { .. } => false, _ => ? }
+    assert !r3
+    let r4 = try { Cli.parse(["in.csv", "a", "b"])?; true } catch { AppError.Usage { .. } => false, _ => ? }
+    assert !r4
+    let r5 = try { Cli.parse(["in.csv", "-d", ",", "-q", ","])?; true } catch { AppError.Usage { .. } => false, _ => ? }
+    assert !r5
+    let r6 = try { Cli.parse(["in.csv", "--row-group-size", "0"])?; true } catch { AppError.Usage { .. } => false, _ => ? }
+    assert !r6
+    let r7 = try { Cli.parse(["in.csv", "-H", "--names=a,b"])?; true } catch { AppError.Usage { .. } => false, _ => ? }
+    assert !r7
+    let r8 = try { Cli.parse(["in.csv", "in.csv"])?; true } catch { AppError.Usage { .. } => false, _ => ? }
+    assert !r8
+}
+
+test "parse help and version short-circuit validation" {
+    let h = Cli.parse(["--help"]) ?? (fail AppError.Usage { msg: "parse failed" })
+    assert h.help
+    let v = Cli.parse(["--version"]) ?? (fail AppError.Usage { msg: "parse failed" })
+    assert v.version
+}
+
+test "split_owned keeps empty segments and order" {
+    let v = split_owned("a,,b,", ',')
+    assert v.len() == 4u64
+    assert v[0] == "a"
+    assert v[1] == ""
+    assert v[2] == "b"
+    assert v[3] == ""
+    let e = split_owned("", ',')
+    assert e.len() == 1u64
+    assert e[0] == ""
+}
+
+test "parse type inference flags" {
+    let c = Cli.parse(["in.csv", "-t", "id=Int64", "--type", "amount=Float64", "--type=2=LargeUtf8", "--infer-rows", "50", "--null-marker", "NA", "--null-marker=null", "--schema", "schema.txt"]) ?? (fail AppError.Usage { msg: "parse failed" })
+    assert c.type_overrides.len() == 3u64
+    assert c.type_overrides[0].col == "id"
+    assert c.type_overrides[0].ty is .Int64
+    assert c.type_overrides[1].ty is .Float64
+    assert c.type_overrides[2].col == "2"
+    assert c.type_overrides[2].ty is .LargeUtf8
+    assert c.infer_rows == 50u64
+    assert c.null_markers.len() == 2u64
+    assert c.null_markers[0] == "NA"
+    assert c.null_markers[1] == "null"
+    assert c.schema_path == "schema.txt"
+}
+
+test "parse rejects bad type flags" {
+    let r1 = try { Cli.parse(["in.csv", "-t", "id"])?; true } catch { AppError.Usage { .. } => false, _ => ? }
+    assert !r1
+    let r2 = try { Cli.parse(["in.csv", "-t", "id=Bogus"])?; true } catch { AppError.Usage { .. } => false, _ => ? }
+    assert !r2
+    let r3 = try { Cli.parse(["in.csv", "--infer-rows", "x"])?; true } catch { AppError.Usage { .. } => false, _ => ? }
+    assert !r3
+    let r4 = try { Cli.parse(["in.csv", "--infer-rows", "999999999"])?; true } catch { AppError.Usage { .. } => false, _ => ? }
+    assert !r4
+}
+
+test "parse threads and memory-budget flags" {
+    let a = Cli.parse(["in.csv", "-j", "4", "--memory-budget", "64M"]) ?? (fail AppError.Usage { msg: "parse failed" })
+    assert a.threads == 4u64
+    assert a.memory_budget == 67_108_864u64
+    let b = Cli.parse(["in.csv", "--threads=0", "--memory-budget=8388608"]) ?? (fail AppError.Usage { msg: "parse failed" })
+    assert b.threads == 0u64
+    assert b.memory_budget == 8_388_608u64
+    let c = Cli.parse(["in.csv", "--threads", "12", "--memory-budget", "1g"]) ?? (fail AppError.Usage { msg: "parse failed" })
+    assert c.threads == 12u64
+    assert c.memory_budget == 1_073_741_824u64
+}
+
+test "parse rejects bad threads and memory-budget values" {
+    let r1 = try { Cli.parse(["in.csv", "--threads", "65"])?; true } catch { AppError.Usage { .. } => false, _ => ? }
+    assert !r1
+    let r2 = try { Cli.parse(["in.csv", "--threads", "x"])?; true } catch { AppError.Usage { .. } => false, _ => ? }
+    assert !r2
+    let r3 = try { Cli.parse(["in.csv", "--memory-budget", "1M"])?; true } catch { AppError.Usage { .. } => false, _ => ? }
+    assert !r3
+    let r4 = try { Cli.parse(["in.csv", "--memory-budget", "10X"])?; true } catch { AppError.Usage { .. } => false, _ => ? }
+    assert !r4
+    let r5 = try { Cli.parse(["in.csv", "--memory-budget", ""])?; true } catch { AppError.Usage { .. } => false, _ => ? }
+    assert !r5
+}
+
+test "parse compress and stdin/stdout operands" {
+    let z = Cli.parse(["in.csv", "--compress", "zstd"]) ?? (fail AppError.Usage { msg: "parse failed" })
+    assert z.codec is .Zstd
+    let l = Cli.parse(["in.csv", "--compress=lz4"]) ?? (fail AppError.Usage { msg: "parse failed" })
+    assert l.codec is .Lz4
+    let n = Cli.parse(["in.csv", "--compress", "none"]) ?? (fail AppError.Usage { msg: "parse failed" })
+    assert n.codec is .None
+    let s = Cli.parse(["-", "out.feather"]) ?? (fail AppError.Usage { msg: "parse failed" })
+    assert s.input == "-"
+    assert s.output == "out.feather"
+    let o = Cli.parse(["in.csv", "-"]) ?? (fail AppError.Usage { msg: "parse failed" })
+    assert o.input == "in.csv"
+    assert o.output == "-"
+    let bad = try { Cli.parse(["in.csv", "--compress", "brotli"])?; true } catch { AppError.Usage { .. } => false, _ => ? }
+    assert !bad
+    let bad2 = try { Cli.parse(["-"])?; true } catch { AppError.Usage { .. } => false, _ => ? }
+    assert !bad2
+}

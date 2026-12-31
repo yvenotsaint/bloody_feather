@@ -1,0 +1,654 @@
+namespace bloody_feather
+
+/// Conversion settings shared across the CSV→Feather pipeline.
+pub struct ConvOpts {
+    pub delimiter: u8 = ','
+    pub quote: u8 = '"'
+    pub keep_bom: bool = false
+    pub no_headers: bool = false
+    pub names: Vec<str> = []
+    pub row_group_size: u64 = 65_536u64
+    pub strict: bool = false
+    pub infer_rows: u64 = 1024u64
+    pub type_overrides: Vec<TypeOverride> = []
+    pub null_markers: Vec<str> = []
+    /// `--schema` columns; when non-empty, inference is replaced by these exact types.
+    pub schema_names: Vec<str> = []
+    pub schema_kinds: Vec<ColType> = []
+    /// Worker threads: 0 = automatic (online CPUs, capped at 32), 1 = serial.
+    pub threads: u64 = 0u64
+    /// Peak working-memory target for in-flight chunks, in bytes.
+    pub memory_budget: u64 = 536_870_912u64
+    /// Optional body compression codec (`--compress`).
+    pub codec: Codec = Codec.None
+}
+
+/// Counts and byte totals produced by one conversion run.
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    pub rows: u64 = 0u64
+    pub cols: u64 = 0u64
+    pub batches: u64 = 0u64
+    pub input_bytes: u64 = 0u64
+    pub output_bytes: u64 = 0u64
+    pub chunks: u64 = 0u64
+    pub threads: u64 = 1u64
+}
+
+/// Decided column layout and where the data rows start.
+struct SourcePlan {
+    priv names: Vec<str>
+    priv ncols: u64
+    /// Byte offset and 1-based line where the data rows start (for sampling and indexing).
+    priv data_at: u64
+    priv data_line: u64
+}
+
+/// Map `in_path`, convert it into a Feather v2 file at `out_path`, and publish atomically.
+priv fn convert_file(
+    in_path: str,
+    out_path: str,
+    conv: ConvOpts,
+    force: bool,
+    durable: bool,
+) -> Result<Stats, AppError> needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Threads, std.os.Libc } {
+    // Input: stdin ('-') is spooled to a scratch file so the mmap-based pipeline can read it.
+    let spooled_path: str = ""
+    if in_path == "-" {
+        let sp: str = spool_stdin() catch { e => return .Err(e) }
+        spooled_path = sp
+    }
+    let src_path: str = if in_path == "-" { spooled_path.clone() } else { in_path }
+    let to_stdout: bool = out_path == "-"
+    if !to_stdout && !force {
+        let exists: bool = std.sys.Fs.exists(out_path) catch { e => return .Err(AppError.Io { e }) }
+        if exists {
+            cleanup_spool(spooled_path)
+            return .Err(AppError.OutputExists { path: out_path.clone() })
+        }
+    }
+    let in_op: std.path.OsPath = std.path.OsPath.from_str(src_path)
+    let m: std.ReadMap = std.sys.Fs.mmap_ro_os(in_op) catch {
+        e => { cleanup_spool(spooled_path); return .Err(AppError.Io { e }) }
+    }
+    let data: [u8] = m.view_of()
+    // Sequential read-ahead hint for large inputs (the mmap is consumed front to back).
+    if data.len() >= 16_777_216u64 {
+        let advised: bool = try { m.advise(.Sequential)?; true } catch { std.os.Errno { .. } => false }
+        let _ = advised
+    }
+    let sink: OutSink = if to_stdout {
+        OutSink.Stdout
+    } else {
+        let af_res: Result<std.sys.AtomicFile, AppError> = try {
+            .Ok(std.sys.AtomicFile.create(out_path, 0o644)?)
+        } catch { e => .Err(AppError.Io { e }) }
+        match af_res {
+            .Ok(af) => OutSink.File(af)
+            .Err(e) => {
+                let _ = close_map_quiet(move m)
+                cleanup_spool(spooled_path)
+                return .Err(e)
+            }
+        }
+    }
+    let r: Result<Stats, AppError> = pipeline(mut sink, data, src_path, conv)
+    let _ = close_map_quiet(move m)
+    cleanup_spool(spooled_path)
+    match r {
+        .Err(e) => { OutSink.abort(sink); .Err(e) }
+        .Ok(stats) => {
+            let cr: Result<(), AppError> = try { OutSink.commit(sink, durable)?; .Ok(()) } catch { e => .Err(e) }
+            match cr {
+                .Ok(_) => .Ok(stats),
+                .Err(e) => .Err(e),
+            }
+        }
+    }
+}
+
+/// Spool standard input to a scratch file and return its path (the caller removes it).
+priv fn spool_stdin() -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { AppError } {
+    let tf: std.fs_ops.TempFile = std.fs_ops.TempFile.create("bloody_feather-stdin") catch { e => fail AppError.Io { e } }
+    let path: str = std.fs_ops.TempFile.path(tf).clone()
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1_048_576u64)
+    let done: bool = false
+    while !done {
+        chunk.clear()
+        let n: u64 = std.sys.Stdio.read_in(mut chunk) catch { e => { std.fs_ops.TempFile.remove(tf); fail AppError.Io { e } } }
+        if chunk.len() > 0u64 {
+            std.fs_ops.TempFile.write_all(tf, chunk.view_of()) catch { e => { std.fs_ops.TempFile.remove(tf); fail AppError.Io { e } } }
+        }
+        if n == 0u64 { done = true }
+    }
+    std.fs_ops.TempFile.close(tf) catch { e => fail AppError.Io { e } }
+    path
+}
+
+/// Remove the stdin spool file if one was created (best-effort; a missing file is fine).
+priv fn cleanup_spool(path: str) needs { std.sys.Fs } {
+    if path.len() == 0u64 { return }
+    let ok: bool = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = ok
+}
+
+/// Best-effort munmap on the error path; the primary failure is what gets reported.
+@cold
+priv fn close_map_quiet(move m: std.ReadMap) -> bool {
+    let ok: bool = try { m.close()?; true } catch { std.os.Errno { .. } => false }
+    ok
+}
+
+/// Run the pipeline with any failure captured as `AppError`.
+pub fn pipeline(mut sink: OutSink, data: [u8], path: str, conv: ConvOpts) -> Result<Stats, AppError> needs { std.sys.Fs, std.sys.Stdio, std.sys.Threads, std.os.Libc } {
+    let r: Result<Stats, AppError> = try { .Ok(pipeline_body(mut sink, data, path, conv)?) } catch { e => .Err(e) }
+    r
+}
+
+priv fn pipeline_body(mut sink: OutSink, data: [u8], path: str, conv: ConvOpts) -> Stats needs { std.sys.Fs, std.sys.Stdio, std.sys.Threads, std.os.Libc } fails { AppError } {
+    let opts: csv.Options = csv.Options {
+        delimiter: conv.delimiter,
+        quote: conv.quote,
+        strict_quotes: conv.strict,
+        track_lines: true,
+    }
+    let plan: SourcePlan = resolve_plan(data, conv, opts)?
+    let ncols: u64 = plan.ncols
+    let data_at: u64 = plan.data_at
+    let data_line: u64 = plan.data_line
+    let names: Vec<str> = plan.names
+    let kinds: Vec<ColType> = resolve_kinds(data, data_at, data_line, ncols, names, conv, opts)?
+    apply_overrides(mut kinds, names, conv.type_overrides)?
+    let schema: arrow.Schema = schema_for(names, kinds)
+    let has_dict_cols: bool = any_dict(kinds)
+    let dicts: Vec<DictTable> = if has_dict_cols {
+        build_dicts(data, data_at, data_line, opts, ncols, kinds, conv.null_markers)?
+    } else {
+        []
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65_536u64)
+    let stream: IpcStream = IpcStream.begin(schema.clone(), mut out, conv.codec) catch { e => fail AppError.Arrow { e } }
+    stream.flush(mut sink, mut out)?
+
+    let rows: u64 = 0u64
+    let batches: u64 = 0u64
+    let chunks_used: u64 = 0u64
+    let threads_used: u64 = 1u64
+    if ncols > 0u64 {
+        let spans: Vec<ChunkSpan> = plan_chunks(data, data_at, data_line, opts, conv.row_group_size)?
+        if spans.len() > 0u64 {
+            // Dictionary batches precede every record batch that references them.
+            if has_dict_cols {
+                for c in 0u64..ncols {
+                    if kinds[c] is .Dictionary {
+                        let (ob, db, nvals): (Vec<u8>, Vec<u8>, u64) = dicts[c].raw_values()
+                        stream.add_dictionary(mut sink, c.to_i64(), move ob, move db, nvals)?
+                    }
+                }
+            }
+            let cfg: ChunkCfg = ChunkCfg {
+                delimiter: conv.delimiter,
+                quote: conv.quote,
+                strict_quotes: conv.strict,
+                strict: conv.strict,
+                has_markers: conv.null_markers.len() > 0u64,
+                row_group_size: conv.row_group_size,
+                codec: conv.codec,
+            }
+            let nchunks: u64 = spans.len()
+            let max_chunk: u64 = max_chunk_bytes(spans)
+            let threads_req: u64 = conv.threads
+            if nchunks > 1u64 && threads_req != 1u64 {
+                let want: u64 = if threads_req == 0u64 { auto_threads() } else { threads_req }
+                let concurrency: u64 = min_u64(min_u64(want, nchunks), 32u64)
+                // Chunks per for_n_bounded call: bounded by the memory budget because a wave's
+                // results are all alive until the wave joins; `for_n_bounded` itself claims
+                // chunk indices dynamically across the workers.
+                let wave_jobs: u64 = min_u64(budget_chunks(conv.memory_budget, max_chunk), nchunks)
+                if concurrency >= 2u64 {
+                    let o: (u64, u64, u64) = run_parallel(mut sink, mut stream, path, spans, data, names, kinds, conv.null_markers, dicts, cfg, wave_jobs, concurrency)?
+                    rows = o.0
+                    batches = o.1
+                    chunks_used = o.2
+                    threads_used = concurrency
+                } else {
+                    let o: (u64, u64, u64) = run_serial(mut sink, mut stream, spans, data, names, kinds, conv.null_markers, dicts, cfg)?
+                    rows = o.0
+                    batches = o.1
+                    chunks_used = o.2
+                    threads_used = 1u64
+                }
+            } else {
+                let o: (u64, u64, u64) = run_serial(mut sink, mut stream, spans, data, names, kinds, conv.null_markers, dicts, cfg)?
+                rows = o.0
+                batches = o.1
+                chunks_used = o.2
+                threads_used = 1u64
+            }
+        }
+    }
+
+    let base: u64 = stream.position()
+    stream.finish(mut out) catch { e => fail AppError.Arrow { e } }
+    let trailer: u64 = out.len()
+    sink.write_all(out.view_of())?
+    out.clear()
+
+    Stats {
+        rows,
+        cols: ncols,
+        batches,
+        input_bytes: data.len(),
+        output_bytes: base + trailer,
+        chunks: chunks_used,
+        threads: threads_used,
+    }
+}
+
+/// Process every chunk on the calling thread, in order, writing each message as it is built.
+priv fn run_serial(
+    mut sink: OutSink,
+    mut stream: IpcStream,
+    spans: Vec<ChunkSpan>,
+    data: [u8],
+    names: Vec<str>,
+    kinds: Vec<ColType>,
+    markers: Vec<str>,
+    dicts: Vec<DictTable>,
+    cfg: ChunkCfg,
+) -> (u64, u64, u64) needs { std.sys.Fs, std.sys.Stdio } fails { AppError } {
+    let rows: u64 = 0u64
+    let batches: u64 = 0u64
+    let chunks_used: u64 = 0u64
+    for sp in spans {
+        let r: Result<ChunkPayload, ChunkFail> = process_chunk(sp, data, kinds, markers, dicts, cfg)
+        match r {
+            .Ok(p) => {
+                if p.rows > 0u64 {
+                    stream.add_chunk(mut sink, p.bytes.view_of(), p.meta_len, p.body_len)?
+                    rows += p.rows
+                    batches += 1u64
+                    chunks_used += 1u64
+                }
+            }
+            .Err(f) => fail translate_fail(f, sp, data, rows, names)
+        }
+    }
+    (rows, batches, chunks_used)
+}
+
+/// One dedicated thread's work: a contiguous range of chunks plus read-only inputs.
+/// The thread maps the input file itself (read-only, same bytes) and converts its chunks.
+struct WorkerArg {
+    priv path: str
+    priv kinds: Vec<ColType>
+    priv markers: Vec<str>
+    priv dicts: Vec<DictTable>
+    priv cfg: ChunkCfg
+    priv spans: Vec<ChunkSpan>
+}
+
+/// Results of one dedicated thread, in the order of its spans.
+struct WorkerOut {
+    priv results: Vec<Result<ChunkPayload, ChunkFail>>
+}
+
+/// Dedicated-thread entry point (no captured state: everything arrives in `a`).
+fn thread_worker(move a: WorkerArg) -> WorkerOut needs { std.sys.Fs } {
+    let m: std.ReadMap = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(a.path)) catch {
+        e => {
+            let failed: Vec<Result<ChunkPayload, ChunkFail>> = Vec.with_capacity(1u64)
+            if a.spans.len() > 0u64 {
+                failed.push(.Err(ChunkFail.Io { kind: e.kind }))
+            }
+            return WorkerOut { results: failed }
+        }
+    }
+    let data: [u8] = m.view_of()
+    let results: Vec<Result<ChunkPayload, ChunkFail>> = Vec.with_capacity(a.spans.len())
+    for sp in a.spans {
+        results.push(process_chunk(sp, data, a.kinds, a.markers, a.dicts, a.cfg))
+    }
+    let _ = close_map_quiet(move m)
+    WorkerOut { results }
+}
+
+/// Process chunks in waves with dedicated threads: at most `wave_jobs` chunks per wave
+/// split over at most `concurrency` threads. A wave is fully joined before its results are
+/// written in input order, so the byte layout never depends on thread count or timing.
+priv fn run_parallel(
+    mut sink: OutSink,
+    mut stream: IpcStream,
+    path: str,
+    spans: Vec<ChunkSpan>,
+    data: [u8],
+    names: Vec<str>,
+    kinds: Vec<ColType>,
+    markers: Vec<str>,
+    dicts: Vec<DictTable>,
+    cfg: ChunkCfg,
+    wave_jobs: u64,
+    concurrency: u64,
+) -> (u64, u64, u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Threads } fails { AppError } {
+    let rows: u64 = 0u64
+    let batches: u64 = 0u64
+    let chunks_used: u64 = 0u64
+    let nchunks: u64 = spans.len()
+    let base: u64 = 0u64
+    while base < nchunks {
+        let wlen: u64 = min_u64(wave_jobs, nchunks - base)
+        let nthreads: u64 = min_u64(concurrency, wlen)
+        let threads: Vec<std.sys.Thread<WorkerOut>> = Vec.with_capacity(nthreads)
+        let spawned_ok: bool = true
+        let spawn_err: std.sys.IoError = std.sys.IoError { kind: .Other { code: 0 }, path: "" }
+        let t: u64 = 0u64
+        while t < nthreads {
+            let lo: u64 = wlen * t / nthreads
+            let hi: u64 = wlen * (t + 1u64) / nthreads
+            let part: Vec<ChunkSpan> = Vec.with_capacity(hi - lo)
+            let k: u64 = lo
+            while k < hi {
+                part.push(spans[base + k])
+                k += 1u64
+            }
+            let arg: WorkerArg = WorkerArg {
+                path: path.clone(),
+                kinds: kinds.clone(),
+                markers: markers.clone(),
+                dicts: dicts.clone(),
+                cfg,
+                spans: move part,
+            }
+            let stack: u64 = 1_048_576u64
+            let opts: std.sys.Thread.Options = std.sys.Thread.Options { stack_bytes: .Some(stack) }
+            let sp: Result<std.sys.Thread<WorkerOut>, std.sys.Thread.SpawnError<WorkerArg>> = std.sys.Thread.spawn(move arg, opts, thread_worker)
+            match sp {
+                .Ok(th) => threads.push(th)
+                .Err(se) => {
+                    spawn_err = se.error
+                    spawned_ok = false
+                    break
+                }
+            }
+            t += 1u64
+        }
+        // Join every started thread before reporting a spawn failure (handles are linear).
+        let outs: Vec<WorkerOut> = Vec.with_capacity(threads.len())
+        for th in move threads {
+            outs.push(std.sys.Thread.join(move th))
+        }
+        if !spawned_ok {
+            fail AppError.Io { e: spawn_err }
+        }
+        let k: u64 = 0u64
+        for wo in move outs {
+            for r in move wo.results {
+                let sp: ChunkSpan = spans[base + k]
+                k += 1u64
+                match r {
+                    .Ok(p) => {
+                        if p.rows > 0u64 {
+                            stream.add_chunk(mut sink, p.bytes.view_of(), p.meta_len, p.body_len)?
+                            rows += p.rows
+                            batches += 1u64
+                            chunks_used += 1u64
+                        }
+                    }
+                    .Err(f) => fail translate_fail(f, sp, data, rows, names)
+                }
+            }
+        }
+        base += wlen
+    }
+    (rows, batches, chunks_used)
+}
+
+/// True when any column is a `Dictionary` column.
+priv fn any_dict(kinds: [ColType]) -> bool {
+    for k in kinds {
+        if k is .Dictionary { return true }
+    }
+    false
+}
+
+/// Cut the data region into chunk byte ranges at every `stride`-th record.
+/// `stride` is `--row-group-size`, so one chunk yields exactly one Arrow record batch.
+priv fn plan_chunks(
+    data: [u8],
+    data_at: u64,
+    data_line: u64,
+    opts: csv.Options,
+    stride: u64,
+) -> Vec<ChunkSpan> fails { AppError } {
+    if data_at >= data.len || stride == 0u64 {
+        return []
+    }
+    // The index pass only needs record boundaries; skip routine line counting.
+    let idx_opts: csv.Options = csv.Options {
+        delimiter: opts.delimiter,
+        quote: opts.quote,
+        strict_quotes: opts.strict_quotes,
+        max_field_bytes: opts.max_field_bytes,
+        max_fields_per_row: opts.max_fields_per_row,
+        track_lines: false,
+    }
+    let offs: Vec<u64> = []
+    let cr: csv.CountResult = csv.index_rows_prefix(data, data_at, data_line, idx_opts, true, stride, 0u64, 0u64, mut offs) catch {
+        e => fail AppError.Csv { e }
+    }
+    let spans: Vec<ChunkSpan> = Vec.with_capacity(offs.len())
+    for i in 0u64..offs.len() {
+        let start: u64 = offs[i]
+        let end: u64 = if i + 1u64 < offs.len() { offs[i + 1u64] } else { data.len() }
+        spans.push(ChunkSpan { start, end })
+    }
+    let _ = cr
+    spans
+}
+
+/// Bytes in the largest chunk of `spans`.
+priv fn max_chunk_bytes(spans: Vec<ChunkSpan>) -> u64 {
+    let m: u64 = 0u64
+    for sp in spans {
+        let len: u64 = sp.end - sp.start
+        if len > m { m = len }
+    }
+    m
+}
+
+/// How many chunk results may be alive at once under the working-memory budget. Each
+/// in-flight chunk is estimated at 1 MiB fixed overhead plus 4× its input bytes (column
+/// builders, serialized IPC message, and alignment slack for columns whose binary form is
+/// wider than their CSV text).
+pub fn budget_chunks(budget: u64, max_chunk_bytes: u64) -> u64 {
+    let quad: u64 = max_chunk_bytes.checked_mul(4u64) catch { std.Overflow { .. } => u64.MAX }
+    let est: u64 = quad.checked_add(1_048_576u64) catch { std.Overflow { .. } => u64.MAX }
+    let n: u64 = budget / est
+    if n < 1u64 { 1u64 } else if n > 1024u64 { 1024u64 } else { n }
+}
+
+/// Effective thread count for the automatic setting: online CPUs, capped at 32.
+priv fn auto_threads() -> u64 needs { std.os.Libc } {
+    let w: u64 = std.os.cpu_count()
+    if w <= 1u64 { 1u64 } else if w > 32u64 { 32u64 } else { w }
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+/// Count physical newlines in `data[0..upto]` with the csv package's rule: `\n` counts,
+/// and a `\r` not followed by `\n` counts; a `\r\n` pair counts once.
+priv fn count_newlines_before(data: [u8], upto: u64) -> u64 {
+    let n: u64 = data.len
+    let lim: u64 = if upto < n { upto } else { n }
+    let c: u64 = 0u64
+    let i: u64 = 0u64
+    while i < lim {
+        let ch: u8 = data[i]
+        if ch == '\n' {
+            c += 1u64
+        } else if ch == '\r' {
+            if i + 1u64 >= n || data[i + 1u64] != '\n' { c += 1u64 }
+        }
+        i += 1u64
+    }
+    c
+}
+
+/// 1-based physical line number of byte offset `off` in `data`.
+priv fn line_at_offset(data: [u8], off: u64) -> u64 { 1u64 + count_newlines_before(data, off) }
+
+/// Shift a chunk-local `csv.Error` (line relative to the chunk's first line, 1-based offset
+/// within the chunk) to global line and byte coordinates.
+priv fn shift_csv_error(e: csv.Error, line_base: u64, off_base: u64) -> csv.Error {
+    let dl: u64 = line_base - 1u64
+    match e {
+        .UnclosedQuote { line, offset } => .UnclosedQuote { line: line + dl, offset: offset + off_base }
+        .BareQuote { line, offset } => .BareQuote { line: line + dl, offset: offset + off_base }
+        .TrailingAfterQuote { line, offset } => .TrailingAfterQuote { line: line + dl, offset: offset + off_base }
+        .FieldTooLarge { line, offset } => .FieldTooLarge { line: line + dl, offset: offset + off_base }
+        .TooManyFields { line, offset } => .TooManyFields { line: line + dl, offset: offset + off_base }
+    }
+}
+
+@cold
+/// Map a chunk failure to an `AppError` with global row/line/byte coordinates.
+/// `rows_so_far` is the number of data rows in all chunks before `span`.
+priv fn translate_fail(f: ChunkFail, span: ChunkSpan, data: [u8], rows_so_far: u64, names: Vec<str>) -> AppError {
+    match f {
+        .Csv { e } => {
+            let line_base: u64 = line_at_offset(data, span.start)
+            AppError.Csv { e: shift_csv_error(e, line_base, span.start) }
+        }
+        .Blank { at } => AppError.Shape { line: line_at_offset(data, span.start + at), msg: "blank line" }
+        .TooMany { at, fields } => AppError.Shape {
+            line: line_at_offset(data, span.start + at),
+            msg: "row has ${fields} fields, expected ${names.len()}",
+        }
+        .Short { at, fields } => AppError.Shape {
+            line: line_at_offset(data, span.start + at),
+            msg: "row has ${fields} fields, expected ${names.len()}",
+        }
+        .Cell { rows_before, col, kind } => AppError.Type {
+            msg: cell_err_message(kind, rows_so_far + rows_before + 1u64, names[col]),
+        }
+        .Arrow { e } => AppError.Arrow { e }
+        .Io { kind } => AppError.Io {
+            e: std.sys.IoError { kind, path: "input" },
+        }
+    }
+}
+
+/// Resolve column types: explicit `--schema` wins, then sampled inference, then `-t`
+/// overrides applied by the caller.
+priv fn resolve_kinds(
+    data: [u8],
+    data_at: u64,
+    data_line: u64,
+    ncols: u64,
+    names: Vec<str>,
+    conv: ConvOpts,
+    opts: csv.Options,
+) -> Vec<ColType> fails { AppError } {
+    if ncols == 0u64 {
+        return []
+    }
+    if conv.schema_kinds.len() > 0u64 {
+        if conv.schema_names.len() != ncols {
+            fail AppError.Type {
+                msg: "--schema has ${conv.schema_names.len()} columns, but the input has ${ncols} (column order must match the header or --names)",
+            }
+        }
+        for i in 0u64..ncols {
+            if conv.schema_names[i] != names[i] {
+                fail AppError.Type {
+                    msg: "--schema column ${i + 1u64} is \"${conv.schema_names[i]}\", but the input column is \"${names[i]}\" (column order must match the header or --names)",
+                }
+            }
+        }
+        return conv.schema_kinds.clone()
+    }
+    if conv.infer_rows == 0u64 {
+        return Vec.filled(ncols, ColType.Utf8)
+    }
+    infer_types(data, data_at, data_line, opts, ncols, conv.infer_rows, conv.null_markers)?
+}
+
+/// Decide column names, column count, and where the data rows start.
+///
+/// - `-H` / `--no-headers`: column count is peeked from the first non-blank record; that
+///   record is data.
+/// - `--names`: explicit names; the first record is data.
+/// - default: first non-blank record supplies names (blank lines skipped, or rejected in strict mode).
+priv fn resolve_plan(data: [u8], conv: ConvOpts, opts: csv.Options) -> SourcePlan fails { AppError } {
+    let start_at: u64 = if conv.keep_bom { 0u64 } else { csv.bom_len(data) }
+
+    if conv.no_headers {
+        let spans: Vec<csv.FieldSpan> = []
+        let peek: csv.Cursor = csv.Cursor.new(start_at, 1u64)
+        let ncols: u64 = 0u64
+        let done: bool = false
+        while !done {
+            let rec_at: u64 = peek.at
+            let ro: Option<csv.Row> = peek.next_row(data, opts, mut spans) catch { e => fail AppError.Csv { e } }
+            match ro {
+                .None => { done = true }
+                .Some(row) => {
+                    if row.fields == 0u64 {
+                        if conv.strict { fail AppError.Shape { line: line_at_offset(data, rec_at), msg: "blank line" } }
+                    } else {
+                        ncols = row.fields
+                        done = true
+                    }
+                }
+            }
+        }
+        let names: Vec<str> = default_names(ncols)
+        return SourcePlan { names, ncols, data_at: start_at, data_line: 1u64 }
+    }
+
+    if conv.names.len() > 0u64 {
+        let names: Vec<str> = unique_names(conv.names)
+        let ncols: u64 = names.len()
+        return SourcePlan { names, ncols, data_at: start_at, data_line: 1u64 }
+    }
+
+    // Header mode: the first non-blank record names the columns.
+    let cur: csv.Cursor = csv.Cursor.new(start_at, 1u64)
+    let spans: Vec<csv.FieldSpan> = []
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    let raw_names: Vec<str> = []
+    let found: bool = false
+    while !found {
+        let rec_at: u64 = cur.at
+        let ro: Option<csv.Row> = cur.next_row(data, opts, mut spans) catch { e => fail AppError.Csv { e } }
+        match ro {
+            .None => { found = true }
+            .Some(row) => {
+                if row.fields == 0u64 {
+                    if conv.strict { fail AppError.Shape { line: line_at_offset(data, rec_at), msg: "blank line" } }
+                } else {
+                    for sp in spans {
+                        let nm: str = if sp.quoting is .Escaped {
+                            csv.unescape_into(data, opts, sp.start, sp.end, mut scratch)
+                            std.text.from_utf8_slice(scratch.view_of()) catch {
+                                _ => fail AppError.Type { msg: "column name is not valid UTF-8" }
+                            }
+                        } else {
+                            std.text.from_utf8_slice(sp.slice(data)) catch {
+                                _ => fail AppError.Type { msg: "column name is not valid UTF-8" }
+                            }
+                        }
+                        raw_names.push(nm)
+                    }
+                    found = true
+                }
+            }
+        }
+    }
+    let names: Vec<str> = unique_names(raw_names)
+    let ncols: u64 = names.len()
+    let data_at: u64 = cur.at
+    let data_line: u64 = cur.line
+    SourcePlan { names, ncols, data_at, data_line }
+}

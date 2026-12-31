@@ -1,0 +1,243 @@
+namespace bloody_feather
+
+/// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's algorithm).
+/// `m` is 1..12, `d` is 1..31.
+pub fn days_from_civil(y_in: i64, m: i64, d: i64) -> i64 {
+    let y: i64 = if m <= 2i64 { y_in - 1i64 } else { y_in }
+    let era: i64 = if y >= 0i64 { y } else { y - 399i64 } / 400i64
+    let yoe: i64 = y - era * 400i64
+    let mp: i64 = if m > 2i64 { m - 3i64 } else { m + 9i64 }
+    let doy: i64 = (153i64 * mp + 2i64) / 5i64 + d - 1i64
+    let doe: i64 = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+priv fn is_leap_year(y: i64) -> bool {
+    (y % 4i64 == 0i64 && y % 100i64 != 0i64) || y % 400i64 == 0i64
+}
+
+priv fn days_in_month(y: i64, m: i64) -> i64 {
+    match m {
+        1i64 | 3i64 | 5i64 | 7i64 | 8i64 | 10i64 | 12i64 => 31i64
+        4i64 | 6i64 | 9i64 | 11i64 => 30i64
+        2i64 => if is_leap_year(y) { 29i64 } else { 28i64 }
+        _ => 0i64
+    }
+}
+
+priv fn dec_digit(b: u8) -> Option<u64> {
+    if b >= '0' && b <= '9' { .Some((b - '0').to_u64()) } else { .None }
+}
+
+priv fn parse_2(b: [u8], at: u64) -> Option<u64> {
+    if at + 2u64 > b.len { return .None }
+    let .Some(d0) = dec_digit(b[at]) else { return .None }
+    let .Some(d1) = dec_digit(b[at + 1u64]) else { return .None }
+    .Some(d0 * 10u64 + d1)
+}
+
+/// Parse `YYYY-MM-DD` (exactly 10 bytes) into days since 1970-01-01.
+pub fn parse_date32(b: [u8]) -> Option<i32> {
+    if b.len != 10u64 || b[4u64] != '-' || b[7u64] != '-' { return .None }
+    let .Some(y4) = parse_2(b, 0u64) else { return .None }
+    let .Some(y2) = parse_2(b, 2u64) else { return .None }
+    let .Some(mo) = parse_2(b, 5u64) else { return .None }
+    let .Some(da) = parse_2(b, 8u64) else { return .None }
+    let y: i64 = (y4 * 100u64 + y2).to_i64()
+    let m: i64 = mo.to_i64()
+    let d: i64 = da.to_i64()
+    if m < 1i64 || m > 12i64 { return .None }
+    if d < 1i64 || d > days_in_month(y, m) { return .None }
+    let days: i64 = days_from_civil(y, m, d)
+    if days < -2_147_483_648i64 || days > 2_147_483_647i64 { return .None }
+    .Some(days.to_i32())
+}
+
+/// Convert a timestamp value given as seconds + nanoseconds-of-second into the target unit.
+priv fn scale_timestamp(secs: i64, frac_ns: u64, unit: arrow.TimeUnit) -> Option<i64> {
+    match unit {
+        .Second => {
+            if frac_ns != 0u64 { return .None }
+            .Some(secs)
+        }
+        .Millisecond => {
+            if frac_ns % 1_000_000u64 != 0u64 { return .None }
+            let mul: i64 = secs.checked_mul(1000i64) catch { std.Overflow { .. } => return .None }
+            .Some(mul.checked_add((frac_ns / 1_000_000u64).to_i64()) catch { std.Overflow { .. } => return .None })
+        }
+        .Microsecond => {
+            if frac_ns % 1_000u64 != 0u64 { return .None }
+            let mul: i64 = secs.checked_mul(1_000_000i64) catch { std.Overflow { .. } => return .None }
+            .Some(mul.checked_add((frac_ns / 1_000u64).to_i64()) catch { std.Overflow { .. } => return .None })
+        }
+        .Nanosecond => {
+            let mul: i64 = secs.checked_mul(1_000_000_000i64) catch { std.Overflow { .. } => return .None }
+            .Some(mul.checked_add(frac_ns.to_i64()) catch { std.Overflow { .. } => return .None })
+        }
+    }
+}
+
+/// Parse `YYYY-MM-DD[T ]HH:MM:SS[.fraction][Z|±HH:MM]` into a timestamp in `unit`.
+/// Fractional digits beyond the unit's precision are rejected; naive values are UTC.
+/// A trailing `Z` or `±HH:MM` offset is applied to produce UTC epoch units.
+pub fn parse_timestamp(b: [u8], unit: arrow.TimeUnit) -> Option<i64> {
+    let n: u64 = b.len
+    if n < 19u64 { return .None }
+    let days_opt: Option<i32> = parse_date32(b[0u64..10u64])
+    let .Some(days_i32) = days_opt else { return .None }
+    let sep: u8 = b[10u64]
+    if sep != 'T' && sep != ' ' && sep != 't' { return .None }
+    if b[13u64] != ':' || b[16u64] != ':' { return .None }
+    let .Some(hh) = parse_2(b, 11u64) else { return .None }
+    let .Some(mi) = parse_2(b, 14u64) else { return .None }
+    let .Some(ss) = parse_2(b, 17u64) else { return .None }
+    if hh > 23u64 || mi > 59u64 || ss > 60u64 { return .None }
+    let mut_at: u64 = 19u64
+    let frac_ns: u64 = 0u64
+    if mut_at < n && b[mut_at] == '.' {
+        mut_at += 1u64
+        let fstart: u64 = mut_at
+        let fdigits: u64 = 0u64
+        while mut_at < n {
+            let c: u8 = b[mut_at]
+            if c < '0' || c > '9' { break }
+            if fdigits >= 9u64 { return .None }
+            frac_ns = frac_ns * 10u64 + (c - '0').to_u64()
+            fdigits += 1u64
+            mut_at += 1u64
+        }
+        if fdigits == 0u64 { return .None }
+        let pad: u64 = 9u64 - fdigits
+        let p: u64 = 0u64
+        while p < pad {
+            frac_ns = frac_ns * 10u64
+            p += 1u64
+        }
+        let _ = fstart
+    }
+    let tz_secs: i64 = 0i64
+    if mut_at < n {
+        let c: u8 = b[mut_at]
+        if c == 'Z' || c == 'z' {
+            mut_at += 1u64
+        } else if c == '+' || c == '-' {
+            let sign: i64 = if c == '+' { 1i64 } else { -1i64 }
+            mut_at += 1u64
+            let .Some(oh) = parse_2(b, mut_at) else { return .None }
+            mut_at += 2u64
+            if mut_at < n && b[mut_at] == ':' { mut_at += 1u64 }
+            let .Some(om) = parse_2(b, mut_at) else { return .None }
+            mut_at += 2u64
+            if oh > 23u64 || om > 59u64 { return .None }
+            tz_secs = sign * (oh * 3600u64 + om * 60u64).to_i64()
+        } else {
+            return .None
+        }
+    }
+    if mut_at != n { return .None }
+    let secs_local: i64 = days_i32.to_i64() * 86400i64 + hh.to_i64() * 3600i64 + mi.to_i64() * 60i64 + ss.to_i64()
+    let secs_utc: i64 = secs_local - tz_secs
+    scale_timestamp(secs_utc, frac_ns, unit)
+}
+
+/// (lo, hi) 128-bit unsigned magnitude `hi * 2^64 + lo`, times 10 plus `d`.
+/// Returns None on 128-bit overflow.
+priv fn u128_mul10_add(lo: u64, hi: u64, d: u64) -> Option<(u64, u64)> {
+    let lo32: u64 = lo & 0xffff_ffffu64
+    let hi32: u64 = lo >> 32u64
+    let a: u64 = lo32 * 10u64
+    let b: u64 = hi32 * 10u64
+    let a_hi: u64 = a >> 32u64
+    let b2: u64 = b + a_hi
+    let base_lo: u64 = (a & 0xffff_ffffu64) | ((b2 & 0xffff_ffffu64) << 32u64)
+    let carry: u64 = b2 >> 32u64
+    let hi_mul: u64 = hi.checked_mul(10u64) catch { std.Overflow { .. } => return .None }
+    let hi2: u64 = hi_mul.checked_add(carry) catch { std.Overflow { .. } => return .None }
+    let lo2: u64 = base_lo.checked_add(d) catch { std.Overflow { .. } => return .None }
+    let hi3: u64 = if lo2 < base_lo {
+        hi2.checked_add(1u64) catch { std.Overflow { .. } => return .None }
+    } else { hi2 }
+    .Some((lo2, hi3))
+}
+
+/// 10^p as (lo, hi); p in 1..=38 fits in u128.
+priv fn pow10_u128(p: u8) -> (u64, u64) {
+    let lo: u64 = 1u64
+    let hi: u64 = 0u64
+    let i: u64 = 0u64
+    while i < p.to_u64() {
+        let .Some((nl, nh)) = u128_mul10_add(lo, hi, 0u64) else { break }
+        lo = nl
+        hi = nh
+        i += 1u64
+    }
+    (lo, hi)
+}
+
+/// Negate a two's-complement 128-bit value stored as (lo, hi).
+priv fn neg128(lo: u64, hi: u64) -> (u64, u64) {
+    let lo2: u64 = (~lo).wrapping_add(1u64)
+    let carry: u64 = if lo2 == 0u64 { 1u64 } else { 0u64 }
+    let hi2: u64 = (~hi).wrapping_add(carry)
+    (lo2, hi2)
+}
+
+/// Parse a decimal string into a little-endian two's-complement 128-bit integer scaled by
+/// `10^scale`. `precision` bounds the scaled magnitude (`|value| < 10^precision`).
+/// Returns `(lo, hi)` where the 16-byte LE encoding is `lo` then `hi`.
+pub fn parse_decimal128(b: [u8], precision: u8, scale: i8) -> Option<(u64, u64)> {
+    if precision == 0u8 || precision > 38u8 { return .None }
+    if scale < 0i8 { return .None }
+    let n: u64 = b.len
+    if n == 0u64 { return .None }
+    let s: u64 = 0u64
+    if b[0u64] == '+' || b[0u64] == '-' { s = 1u64 }
+    if s >= n { return .None }
+    let sc: u64 = scale.to_i64().to_u64()   // scale validated 0..=precision at parse time
+    let lo: u64 = 0u64
+    let hi: u64 = 0u64
+    let int_digits: u64 = 0u64
+    let frac_digits: u64 = 0u64
+    let seen_dot: bool = false
+    let i: u64 = s
+    while i < n {
+        let c: u8 = b[i]
+        if c == '.' {
+            if seen_dot { return .None }
+            seen_dot = true
+            i += 1u64
+            continue
+        }
+        if c < '0' || c > '9' { return .None }
+        let d: u64 = (c - '0').to_u64()
+        let .Some((nl, nh)) = u128_mul10_add(lo, hi, d) else { return .None }
+        lo = nl
+        hi = nh
+        if seen_dot {
+            frac_digits += 1u64
+            if frac_digits > sc { return .None }
+        } else {
+            int_digits += 1u64
+        }
+        i += 1u64
+    }
+    if int_digits == 0u64 && frac_digits == 0u64 { return .None }
+    // Pad the fraction to the declared scale.
+    let pad: u64 = sc - frac_digits
+    let p: u64 = 0u64
+    while p < pad {
+        let .Some((nl, nh)) = u128_mul10_add(lo, hi, 0u64) else { return .None }
+        lo = nl
+        hi = nh
+        p += 1u64
+    }
+    // |value| must be < 10^precision.
+    let (plo, phi) = pow10_u128(precision)
+    let in_range: bool = if hi < phi { true } else if hi > phi { false } else { lo < plo }
+    if !in_range { return .None }
+    if b[0u64] == '-' {
+        let (nlo, nhi) = neg128(lo, hi)
+        return .Some((nlo, nhi))
+    }
+    .Some((lo, hi))
+}

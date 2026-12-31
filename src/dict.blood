@@ -1,0 +1,312 @@
+namespace bloody_feather
+
+/// Sorted unique UTF-8 dictionary values for one `Dictionary<Int32, Utf8>` column.
+/// Values are stored in one byte buffer (`data`) with 4-byte offsets `offsets`
+/// (length = number of values + 1), matching an Arrow Utf8 value array.
+pub struct DictTable {
+    pub data: Vec<u8>
+    pub offsets: Vec<u32>
+}
+
+/// Empty table: zero values, one zero offset.
+pub fn DictTable.empty() -> DictTable {
+    let offs: Vec<u32> = Vec.with_capacity<u32>(1u64)
+    offs.push(0u32)
+    DictTable { data: Vec.new<u8>(), offsets: move offs }
+}
+
+/// Lexicographic byte comparison: -1 if a < b, 0 if equal, 1 if a > b.
+pub fn cmp_bytes(a: [u8], b: [u8]) -> i64 {
+    let n: u64 = if a.len < b.len { a.len } else { b.len }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] < b[i] { return -1i64 }
+        if a[i] > b[i] { return 1i64 }
+        i += 1u64
+    }
+    if a.len < b.len { -1i64 } else if a.len > b.len { 1i64 } else { 0i64 }
+}
+
+/// Look up `key` in the sorted table by binary search.
+pub fn DictTable.find(d: view DictTable, key: [u8]) -> Option<u64> {
+    let n: u64 = d.offsets.len() - 1u64
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let s: u64 = d.offsets[mid].to_u64()
+        let e: u64 = d.offsets[mid + 1u64].to_u64()
+        let sl: [u8] = d.data[s..e]
+        let c: i64 = cmp_bytes(sl, key)
+        if c == 0i64 { return .Some(mid) }
+        if c < 0i64 { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+/// Deep copy of a viewed table (used to hand one worker's dictionary to a column builder).
+pub fn DictTable.copy_from(d: view DictTable) -> DictTable {
+    DictTable { data: d.data.clone(), offsets: d.offsets.clone() }
+}
+
+/// IPC-ready value buffers of the dictionary: i32-LE offsets bytes, data bytes, count.
+pub fn DictTable.raw_values(d: view DictTable) -> (Vec<u8>, Vec<u8>, u64) {
+    let n: u64 = d.offsets.len() - 1u64
+    let ob: Vec<u8> = Vec.with_capacity<u8>(d.offsets.len() * 4u64)
+    for i in 0u64..d.offsets.len() {
+        ob.push_u32_le(d.offsets[i])
+    }
+    let db: Vec<u8> = d.data.clone()
+    (ob, db, n)
+}
+
+/// Open-addressed hash set for one dictionary column, storing each distinct value once in
+/// `data`/`offsets` (UTF-8 bytes) plus a probe table of value indices. Lookups compare the
+/// incoming byte span directly against stored bytes, so the scan allocates nothing per row.
+pub struct DictSet {
+    priv data: Vec<u8>
+    priv offsets: Vec<u32>
+    priv slots: Vec<u32>
+    priv mask: u64
+    priv count: u64
+}
+
+const DICT_EMPTY: u32 = 0xffff_ffffu32
+
+/// FNV-1a 64-bit hash over a byte slice.
+@overflow(wrap)
+pub fn hash_bytes(b: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let i: u64 = 0u64
+    while i < b.len {
+        h = (h ^ b[i].to_u64()) * 1099511628211u64
+        i += 1u64
+    }
+    h
+}
+
+pub fn DictSet.new() -> DictSet {
+    let offs: Vec<u32> = Vec.with_capacity<u32>(16u64)
+    offs.push(0u32)
+    DictSet {
+        data: Vec.with_capacity<u8>(256u64),
+        offsets: move offs,
+        slots: Vec.filled(64u64, DICT_EMPTY),
+        mask: 63u64,
+        count: 0u64,
+    }
+}
+
+/// Insert `key` if new and return its value index, or `None` when the column would exceed
+/// the Int32 dictionary key count or the Utf8 offset limit.
+pub fn DictSet.find_or_add(mut s: DictSet, key: [u8]) -> Option<u32> {
+    let h0: u64 = hash_bytes(key) & s.mask
+    let found: Option<u32> = loop (h: u64 = h0) {
+        let slot: u32 = s.slots[h]
+        if slot == DICT_EMPTY {
+            if s.count >= 2_147_483_647u64 {
+                break .None
+            }
+            let total: u64 = s.data.len() + key.len()
+            if total > 2_147_483_647u64 {
+                break .None
+            }
+            let idx: u32 = s.count.to_u32()
+            s.data.push_bytes(key)
+            s.offsets.push(total.to_u32())
+            s.slots[h] = idx
+            s.count += 1u64
+            if s.count * 10u64 >= s.slots.len() * 7u64 {
+                DictSet.grow(mut s)
+            }
+            break .Some(idx)
+        }
+        let v: u64 = slot.to_u64()
+        let st: u64 = s.offsets[v].to_u64()
+        let en: u64 = s.offsets[v + 1u64].to_u64()
+        if s.data[st..en].eq(key) { break .Some(slot) }
+        continue((h + 1u64) & s.mask)
+    }
+    found
+}
+
+priv fn DictSet.grow(mut s: DictSet) {
+    let newcap: u64 = s.slots.len() * 2u64
+    let newmask: u64 = newcap - 1u64
+    let slots: Vec<u32> = Vec.filled(newcap, DICT_EMPTY)
+    let i: u64 = 0u64
+    while i < s.slots.len() {
+        let slot: u32 = s.slots[i]
+        if slot != DICT_EMPTY {
+            let v: u64 = slot.to_u64()
+            let st: u64 = s.offsets[v].to_u64()
+            let en: u64 = s.offsets[v + 1u64].to_u64()
+            let h0: u64 = hash_bytes(s.data[st..en]) & newmask
+            let placed: bool = loop (h: u64 = h0) {
+                if slots[h] == DICT_EMPTY {
+                    slots[h] = slot
+                    break true
+                }
+                continue((h + 1u64) & newmask)
+            }
+            let _ = placed
+        }
+        i += 1u64
+    }
+    s.slots = move slots
+    s.mask = newmask
+}
+
+/// Comparator over two stored values (by value index) of a set's buffers.
+priv fn cmp_stored(data: [u8], offsets: [u32], a: u64, b: u64) -> std.Ordering {
+    let sa: u64 = offsets[a].to_u64()
+    let ea: u64 = offsets[a + 1u64].to_u64()
+    let sb: u64 = offsets[b].to_u64()
+    let eb: u64 = offsets[b + 1u64].to_u64()
+    let c: i64 = cmp_bytes(data[sa..ea], data[sb..eb])
+    if c < 0i64 { .Less } else if c > 0i64 { .Greater } else { .Equal }
+}
+
+/// Finish the set as a sorted [[DictTable]]: unique values are ordered lexicographically.
+pub fn DictSet.finish(move s: DictSet) -> DictTable {
+    let n: u64 = s.count
+    if n == 0u64 {
+        return DictTable.empty()
+    }
+    if n == 1u64 {
+        return DictTable { data: move s.data, offsets: move s.offsets }
+    }
+    let order: Vec<u32> = Vec.with_capacity<u32>(n)
+    let i: u64 = 0u64
+    while i < n {
+        order.push(i.to_u32())
+        i += 1u64
+    }
+    let db: [u8] = s.data.view_of()
+    let offs: [u32] = s.offsets.view_of()
+    order.sort_by { a, b => cmp_stored(db, offs, a.to_u64(), b.to_u64()) }
+    let out: DictTable = DictTable.empty()
+    out.offsets.clear()
+    out.offsets.push(0u32)
+    let total: u64 = 0u64
+    for k in order {
+        let v: u64 = k.to_u64()
+        let st: u64 = offs[v].to_u64()
+        let en: u64 = offs[v + 1u64].to_u64()
+        out.data.push_bytes(db[st..en])
+        total += en - st
+        out.offsets.push(total.to_u32())
+    }
+    out
+}
+
+/// Per-dictionary-column scan state for `csv.scan_rows`. Collects distinct non-null values
+/// of several dictionary columns in one pass (no per-row allocation).
+struct DictScanSink {
+    priv sets: Vec<DictSet>
+    priv is_dict: Vec<bool>
+    priv scratch: std.bytes.Bytes
+    priv has_markers: bool
+    priv markers: Vec<str>
+    priv opts: csv.Options
+    priv failed: bool
+}
+
+impl csv.RowSink for DictScanSink {
+    fn on_row(mut s: DictScanSink, data: [u8], _opts: csv.Options, _row: csv.Row, fields: [csv.FieldSpan]) {
+        if s.failed { return }
+        let nf: u64 = fields.len()
+        let c: u64 = 0u64
+        while c < s.is_dict.len() {
+            if s.is_dict[c] && c < nf {
+                let sp: csv.FieldSpan = fields[c]
+                if sp.quoting is .Escaped {
+                    csv.unescape_into(data, s.opts, sp.start, sp.end, mut s.scratch)
+                    let usl: [u8] = s.scratch.view_of()
+                    if !(s.has_markers && matches_marker(usl, s.markers)) {
+                        if s.sets[c].find_or_add(usl) is .None {
+                            s.failed = true
+                            return
+                        }
+                    }
+                } else if !(sp.quoting is .Plain && sp.start == sp.end) {
+                    let sl: [u8] = data[sp.start..sp.end]
+                    if !(s.has_markers && matches_marker(sl, s.markers)) {
+                        if s.sets[c].find_or_add(sl) is .None {
+                            s.failed = true
+                            return
+                        }
+                    }
+                }
+            }
+            c += 1u64
+        }
+    }
+}
+
+/// Build one [[DictTable]] per column; non-dictionary columns get an empty table.
+/// All dictionary columns are collected in one `csv.scan_rows` pass.
+pub fn build_dicts(
+    data: [u8],
+    data_at: u64,
+    data_line: u64,
+    opts: csv.Options,
+    ncols: u64,
+    kinds: [ColType],
+    markers: Vec<str>,
+) -> Vec<DictTable> fails { AppError } {
+    let out: Vec<DictTable> = Vec.with_capacity(ncols)
+    let any: bool = any_dict_kind(kinds, ncols)
+    if !any || data_at >= data.len {
+        for _ in 0u64..ncols { out.push(DictTable.empty()) }
+        return out
+    }
+    let sets: Vec<DictSet> = Vec.with_capacity(ncols)
+    let is_dict: Vec<bool> = Vec.with_capacity(ncols)
+    for c in 0u64..ncols {
+        let d: bool = kinds[c] is .Dictionary
+        is_dict.push(d)
+        if d { sets.push(DictSet.new()) } else { sets.push(DictSet.new()) }
+    }
+    let sink: DictScanSink = DictScanSink {
+        sets: move sets,
+        is_dict: move is_dict,
+        scratch: std.bytes.Bytes.new(),
+        has_markers: markers.len() > 0u64,
+        markers: markers.clone(),
+        opts,
+        failed: false,
+    }
+    let scan_opts: csv.Options = csv.Options {
+        delimiter: opts.delimiter,
+        quote: opts.quote,
+        strict_quotes: opts.strict_quotes,
+        max_field_bytes: opts.max_field_bytes,
+        max_fields_per_row: opts.max_fields_per_row,
+        track_lines: false,
+    }
+    let _ = csv.scan_rows(data[data_at..], scan_opts, mut sink) catch { e => fail AppError.Csv { e } }
+    if sink.failed {
+        fail AppError.Type { msg: "dictionary column exceeds the Int32 key or Utf8 offset limit" }
+    }
+    let mut_sets: Vec<DictSet> = sink.sets
+    let idx: u64 = 0u64
+    for st in move mut_sets {
+        if kinds[idx] is .Dictionary {
+            out.push(st.finish())
+        } else {
+            out.push(DictTable.empty())
+        }
+        idx += 1u64
+    }
+    out
+}
+
+priv fn any_dict_kind(kinds: [ColType], ncols: u64) -> bool {
+    let c: u64 = 0u64
+    while c < ncols {
+        if kinds[c] is .Dictionary { return true }
+        c += 1u64
+    }
+    false
+}

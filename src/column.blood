@@ -1,0 +1,328 @@
+namespace bloody_feather
+
+/// Largest offset an Arrow `Utf8` column can hold (`i32` offset buffer).
+const UTF8_MAX_OFFSET: u64 = 2_147_483_647u64
+
+/// Builder for one Arrow column of type [[ColType]]. Buffers are grown in place and adopted
+/// without copying at batch finish; validity is a lazy bitmap (zero bytes when no nulls).
+pub struct ColBuild {
+    priv kind: ColType
+    priv rows: u64
+    /// Fixed-width values, little-endian: Int64/UInt64/Float64/Timestamp 8 bytes,
+    /// Date32 4 bytes, Decimal128 16 bytes, Dictionary Int32 keys 4 bytes.
+    priv fixed: Vec<u8>
+    /// Boolean values, LSB-first.
+    priv bits: arrow.BitmapBuilder
+    /// Utf8 (i32) / LargeUtf8 (i64) offsets; starts with a single 0.
+    priv offs: Vec<u8>
+    /// Utf8 / LargeUtf8 data bytes.
+    priv data: Vec<u8>
+    priv nulls: arrow.NullBuilder
+    /// Sorted dictionary for a `Dictionary` column (empty for other kinds).
+    priv dict: DictTable
+}
+
+/// Start an empty builder for `kind` with an empty dictionary, sized for `row_cap` rows.
+pub fn ColBuild.new(move kind: ColType, row_cap: u64, data_cap: u64) -> ColBuild {
+    ColBuild.new_dict(move kind, row_cap, data_cap, DictTable.empty())
+}
+
+/// Start an empty builder for `kind` with `dict` as the sorted dictionary used by a
+/// `Dictionary` column.
+pub fn ColBuild.new_dict(move kind: ColType, row_cap: u64, data_cap: u64, move dict: DictTable) -> ColBuild {
+    let fixed: Vec<u8> = match kind {
+        .Int64 | .UInt64 | .Float64 | .Timestamp { .. } => Vec.with_capacity<u8>(row_cap * 8u64),
+        .Date32 | .Dictionary => Vec.with_capacity<u8>(row_cap * 4u64),
+        .Decimal128 { .. } => Vec.with_capacity<u8>(row_cap * 16u64),
+        _ => Vec.new<u8>(),
+    }
+    let bits: arrow.BitmapBuilder = match kind {
+        .Boolean => arrow.BitmapBuilder.with_capacity(row_cap),
+        _ => arrow.BitmapBuilder.new(),
+    }
+    let offs: Vec<u8> = match kind {
+        .Utf8 => {
+            let v: Vec<u8> = Vec.with_capacity<u8>((row_cap + 1u64) * 4u64)
+            v.push_u32_le(0u32)
+            v
+        }
+        .LargeUtf8 => {
+            let v: Vec<u8> = Vec.with_capacity<u8>((row_cap + 1u64) * 8u64)
+            v.push_u64_le(0u64)
+            v
+        }
+        _ => Vec.new<u8>(),
+    }
+    let data: Vec<u8> = match kind {
+        .Utf8 => Vec.with_capacity<u8>(data_cap),
+        .LargeUtf8 => Vec.with_capacity<u8>(data_cap),
+        _ => Vec.new<u8>(),
+    }
+    ColBuild {
+        kind,
+        rows: 0u64,
+        fixed: move fixed,
+        bits: move bits,
+        offs: move offs,
+        data: move data,
+        nulls: arrow.NullBuilder.with_capacity(row_cap),
+        dict: move dict,
+    }
+}
+
+/// Append one null slot. Every kind reserves its value slot so row counts stay aligned.
+@inline
+pub fn ColBuild.push_null(mut b: ColBuild) {
+    match b.kind {
+        .Null => {}
+        .Boolean => { b.bits.append(false) }
+        .Int64 | .UInt64 | .Float64 | .Timestamp { .. } => { b.fixed.push_u64_le(0u64) }
+        .Date32 | .Dictionary => { b.fixed.push_u32_le(0u32) }
+        .Decimal128 { .. } => { b.fixed.push_u64_le(0u64); b.fixed.push_u64_le(0u64) }
+        .Utf8 => { b.offs.push_u32_le(b.data.len().to_u32()) }
+        .LargeUtf8 => { b.offs.push_u64_le(b.data.len()) }
+    }
+    b.nulls.append_null()
+    b.rows += 1u64
+}
+
+/// Why a cell could not be appended to its column. Carries no row/column text: the
+/// caller formats it with [[cell_err_message]] once the global row number is known.
+@derive(Copy, Eq, Show)
+pub enum CellErrKind {
+    NotNull
+    BadBool
+    BadInt64
+    BadUInt64
+    BadFloat64
+    Utf8Limit
+    BadDate32
+    BadTimestamp
+    BadDecimal128
+    DictKeyMissing
+}
+
+/// One cell append failure with the column index that produced it.
+@derive(Copy, Eq, Show)
+pub struct CellFailure {
+    pub col: u64
+    pub kind: CellErrKind
+}
+
+/// Human message for a rejected cell at 1-based data `row` in column `col`.
+@cold
+pub fn cell_err_message(kind: CellErrKind, row: u64, col: str) -> str {
+    match kind {
+        .NotNull => "row ${row} column \"${col}\": value is not null, but the column was inferred Null (pass -t ${col}=Utf8 or --infer-rows 0)"
+        .BadBool => "row ${row} column \"${col}\": value is not a Boolean (expected true/false; pass -t ${col}=Utf8 to keep it as text)"
+        .BadInt64 => "row ${row} column \"${col}\": value is not a valid Int64 (pass -t ${col}=Utf8 to keep it as text)"
+        .BadUInt64 => "row ${row} column \"${col}\": value is not a valid UInt64 (pass -t ${col}=Utf8 to keep it as text)"
+        .BadFloat64 => "row ${row} column \"${col}\": value is not a valid Float64 (pass -t ${col}=Utf8 to keep it as text)"
+        .Utf8Limit => "Utf8 column \"${col}\" exceeds the 2 GiB i32 offset limit within one batch; reduce --row-group-size or pass -t ${col}=LargeUtf8"
+        .BadDate32 => "row ${row} column \"${col}\": value is not a Date32 (expected YYYY-MM-DD; pass -t ${col}=Utf8 to keep it as text)"
+        .BadTimestamp => "row ${row} column \"${col}\": value is not a valid Timestamp (expected YYYY-MM-DD[T ]HH:MM:SS[.fff][Z|±HH:MM] in the column unit; pass -t ${col}=Utf8 to keep it as text)"
+        .BadDecimal128 => "row ${row} column \"${col}\": value is not a valid Decimal128(precision, scale) (pass -t ${col}=Utf8 to keep it as text)"
+        .DictKeyMissing => "row ${row} column \"${col}\": value not present in the column dictionary"
+    }
+}
+
+/// Append one non-null value parsed according to the column type.
+@inline
+pub fn ColBuild.push_value(mut b: ColBuild, bytes: [u8]) fails { CellErrKind } {
+    match b.kind {
+        .Null => fail CellErrKind.NotNull
+        .Boolean => {
+            match parse_bool_ci(bytes) {
+                .Some(v) => b.bits.append(v)
+                .None => fail CellErrKind.BadBool
+            }
+        }
+        .Int64 => {
+            let v: i64 = std.num.parse_i64_bytes(bytes) catch {
+                std.Malformed { .. } | std.Overflow { .. } => fail CellErrKind.BadInt64
+            }
+            b.fixed.push_u64_le(v.to_u64())
+        }
+        .UInt64 => {
+            match parse_u64_digits(bytes) {
+                .Some(v) => b.fixed.push_u64_le(v)
+                .None => fail CellErrKind.BadUInt64
+            }
+        }
+        .Float64 => {
+            let v: f64 = std.num.parse_f64_bytes(bytes) catch {
+                std.Malformed { .. } => fail CellErrKind.BadFloat64
+            }
+            b.fixed.push_u64_le(std.f64.to_bits(v))
+        }
+        .Utf8 => {
+            let next_len: u64 = b.data.len() + bytes.len()
+            if next_len > UTF8_MAX_OFFSET {
+                fail CellErrKind.Utf8Limit
+            }
+            b.data.push_bytes(bytes)
+            b.offs.push_u32_le(next_len.to_u32())
+        }
+        .LargeUtf8 => {
+            let next_len: u64 = b.data.len() + bytes.len()
+            b.data.push_bytes(bytes)
+            b.offs.push_u64_le(next_len)
+        }
+        .Date32 => {
+            match parse_date32(bytes) {
+                .Some(v) => b.fixed.push_u32_le(v.to_u32())
+                .None => fail CellErrKind.BadDate32
+            }
+        }
+        .Timestamp { unit, tz } => {
+            let _ = tz
+            match parse_timestamp(bytes, unit) {
+                .Some(v) => b.fixed.push_u64_le(v.to_u64())
+                .None => fail CellErrKind.BadTimestamp
+            }
+        }
+        .Decimal128 { precision, scale } => {
+            match parse_decimal128(bytes, precision, scale) {
+                .Some((lo, hi)) => { b.fixed.push_u64_le(lo); b.fixed.push_u64_le(hi) }
+                .None => fail CellErrKind.BadDecimal128
+            }
+        }
+        .Dictionary => {
+            match b.dict.find(bytes) {
+                .Some(k) => b.fixed.push_u32_le(k.to_u32())
+                .None => fail CellErrKind.DictKeyMissing
+            }
+        }
+    }
+    b.nulls.append_valid()
+    b.rows += 1u64
+}
+
+@inline
+/// Append one parsed CSV record (`row_fields` fields from `spans` into `ncols` columns).
+/// Shared by the serial and chunk-parallel converters so the null/empty/unescape rules and
+/// the column push logic exist once. `src` is the slice `spans` index into.
+pub fn push_record(
+    mut builders: Vec<ColBuild>,
+    spans: [csv.FieldSpan],
+    row_fields: u64,
+    ncols: u64,
+    src: [u8],
+    opts: csv.Options,
+    markers: [str],
+    has_markers: bool,
+    mut scratch: std.bytes.Bytes,
+) fails { CellFailure } {
+    for c in 0u64..ncols {
+        if c < row_fields {
+            let sp: csv.FieldSpan = spans[c]
+            if sp.quoting is .Escaped {
+                csv.unescape_into(src, opts, sp.start, sp.end, mut scratch)
+                let sl: [u8] = scratch.view_of()
+                if has_markers && matches_marker(sl, markers) {
+                    builders[c].push_null()
+                } else {
+                    builders[c].push_value(sl) catch { kind => fail CellFailure { col: c, kind } }
+                }
+            } else if sp.quoting is .Plain && sp.start == sp.end {
+                // Unquoted empty field is a null; `""` stays an empty string.
+                builders[c].push_null()
+            } else {
+                let sl: [u8] = sp.slice(src)
+                if has_markers && matches_marker(sl, markers) {
+                    builders[c].push_null()
+                } else {
+                    builders[c].push_value(sl) catch { kind => fail CellFailure { col: c, kind } }
+                }
+            }
+        } else {
+            builders[c].push_null()
+        }
+    }
+}
+
+/// Convert the builder into IPC-ready raw buffers (moves value buffers without copying;
+/// copies only the small validity/boolean bitmaps). UTF-8 data is validated once per batch.
+pub fn ColBuild.to_raw(move b: ColBuild) -> RawCol fails { arrow.Error } {
+    let rows: u64 = b.rows
+    let nb: arrow.NullBuffer = b.nulls.finish()
+    let nc: u64 = nb.null_count()
+    let validity: Vec<u8> = if nc > 0u64 { nb.raw_bytes().to_vec() } else { [] }
+    let kind: RawColKind = match b.kind {
+        .Null => .Empty
+        .Boolean => {
+            let vb: arrow.Buffer = b.bits.finish_buffer()
+            let bytes: Vec<u8> = vb.as_bytes().to_vec()
+            .One { values: move bytes }
+        }
+        .Int64 | .UInt64 | .Float64 | .Date32 | .Timestamp { .. } | .Decimal128 { .. } | .Dictionary => {
+            .One { values: move b.fixed }
+        }
+        .Utf8 | .LargeUtf8 => {
+            // Validate the column's UTF-8 once per batch (as BinaryArray.from_parts did).
+            std.bytes.validate_utf8(b.data.view_of()) catch { _ => fail arrow.Error.InvalidUtf8 }
+            .Two { offsets: move b.offs, data: move b.data }
+        }
+    }
+    RawCol { rows, null_count: nc, validity, kind }
+}
+
+/// One fresh builder per column, sized for one batch.
+/// One fresh builder per column, sized for one batch. `data_cap` is the per-string-column
+/// initial data capacity; `dicts` holds one dictionary table per column (empty for
+/// non-dictionary columns).
+pub fn new_builders(kinds: [ColType], row_group_size: u64, data_cap: u64, dicts: [DictTable]) -> Vec<ColBuild> {
+    let out: Vec<ColBuild> = Vec.with_capacity(kinds.len())
+    for i in 0u64..kinds.len() {
+        if kinds[i] is .Dictionary {
+            out.push(ColBuild.new_dict(kinds[i].clone(), row_group_size, data_cap, DictTable.copy_from(dicts[i])))
+        } else {
+            out.push(ColBuild.new(kinds[i].clone(), row_group_size, data_cap))
+        }
+    }
+    out
+}
+
+/// Make every name non-empty and unique: empty names become `column_N`; a repeated
+/// name gets the smallest free `_2`, `_3`, … suffix that collides with no other raw
+/// name (deterministic, order-preserving). Column counts are small, so linear scans over
+/// the name lists avoid linking a hash set.
+pub fn unique_names(raw: Vec<str>) -> Vec<str> {
+    let used: Vec<str> = Vec.with_capacity(raw.len())
+    let out: Vec<str> = Vec.with_capacity(raw.len())
+    let idx: u64 = 0u64
+    for r in raw {
+        let base: str = if r.len() > 0u64 { r.clone() } else { "column_${idx + 1u64}" }
+        if !vec_has(used, base) {
+            used.push(base.clone())
+            out.push(base)
+        } else {
+            let name: str = loop (k: u64 = 2u64) {
+                let cand: str = "${base}_${k}"
+                if !vec_has(used, cand) && !vec_has(raw, cand) { break cand }
+                continue(k + 1u64)
+            }
+            used.push(name.clone())
+            out.push(name)
+        }
+        idx += 1u64
+    }
+    out
+}
+
+/// Linear membership test over a string list.
+priv fn vec_has(xs: [str], needle: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == needle { return true }
+    }
+    false
+}
+
+/// Default names for `-H` / `--no-headers`: `column_1` … `column_N`.
+pub fn default_names(n: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out.push("column_${i + 1u64}")
+    }
+    out
+}

@@ -1,0 +1,111 @@
+namespace bloody_feather
+
+test "days_from_civil epoch and known dates" {
+    assert days_from_civil(1970i64, 1i64, 1i64) == 0i64
+    assert days_from_civil(1970i64, 1i64, 2i64) == 1i64
+    assert days_from_civil(1969i64, 12i64, 31i64) == -1i64
+    assert days_from_civil(2000i64, 1i64, 1i64) == 10957i64
+    assert days_from_civil(2024i64, 1i64, 1i64) == 19723i64
+    assert days_from_civil(2024i64, 2i64, 29i64) == 19782i64
+    assert days_from_civil(1970i64, 3i64, 1i64) == 59i64
+    assert days_from_civil(1968i64, 2i64, 29i64) == -672i64
+}
+
+test "parse_date32 accepts valid dates and rejects malformed" {
+    assert parse_date32(b"1970-01-01") is .Some(0i32)
+    assert parse_date32(b"2024-01-01") is .Some(19723i32)
+    assert parse_date32(b"2024-02-29") is .Some(19782i32)
+    assert parse_date32(b"1969-12-31") is .Some(-1i32)
+    assert parse_date32(b"2000-01-01") is .Some(10957i32)
+    assert parse_date32(b"2023-02-29") is .None
+    assert parse_date32(b"2024-13-01") is .None
+    assert parse_date32(b"2024-00-01") is .None
+    assert parse_date32(b"2024-01-32") is .None
+    assert parse_date32(b"2024-1-01") is .None
+    assert parse_date32(b"2024/01/01") is .None
+    assert parse_date32(b"") is .None
+    assert parse_date32(b"2024-01-01x") is .None
+}
+
+test "parse_timestamp basic forms and unit scaling" {
+    assert parse_timestamp(b"1970-01-01T00:00:00", arrow.TimeUnit.Second) is .Some(0i64)
+    assert parse_timestamp(b"1970-01-01 00:00:01", arrow.TimeUnit.Second) is .Some(1i64)
+    assert parse_timestamp(b"2023-11-14T22:13:20Z", arrow.TimeUnit.Second) is .Some(1_700_000_000i64)
+    assert parse_timestamp(b"2023-11-14T22:13:20.123Z", arrow.TimeUnit.Millisecond) is .Some(1_700_000_000_123i64)
+    assert parse_timestamp(b"2023-11-14T22:13:20.123456Z", arrow.TimeUnit.Microsecond) is .Some(1_700_000_000_123_456i64)
+    assert parse_timestamp(b"2023-11-14T22:13:20.123456789Z", arrow.TimeUnit.Nanosecond) is .Some(1_700_000_000_123_456_789i64)
+    // offset: 22:13:20+02:00 == 20:13:20Z
+    assert parse_timestamp(b"2023-11-14T22:13:20+02:00", arrow.TimeUnit.Second) is .Some(1_699_992_800i64)
+    assert parse_timestamp(b"1970-01-01T00:00:00.5", arrow.TimeUnit.Second) is .None
+    assert parse_timestamp(b"1970-01-01T00:00:00.123", arrow.TimeUnit.Second) is .None
+    assert parse_timestamp(b"1970-01-01T00:00:00.1234", arrow.TimeUnit.Millisecond) is .None
+    assert parse_timestamp(b"1970-01-01", arrow.TimeUnit.Second) is .None
+    assert parse_timestamp(b"1970-01-01T24:00:00", arrow.TimeUnit.Second) is .None
+    assert parse_timestamp(b"1970-01-01T00:60:00", arrow.TimeUnit.Second) is .None
+    assert parse_timestamp(b"1970-01-01T00:00:00+99:00", arrow.TimeUnit.Second) is .None
+    assert parse_timestamp(b"1970-01-01T00:00:00.5", arrow.TimeUnit.Millisecond) is .Some(500i64)
+    assert parse_timestamp(b"1970-01-01T00:00:00.5", arrow.TimeUnit.Microsecond) is .Some(500_000i64)
+    assert parse_timestamp(b"1970-01-01T00:00:00.5", arrow.TimeUnit.Nanosecond) is .Some(500_000_000i64)
+    assert parse_timestamp(b"1970-01-01T00:00:00.0000000005", arrow.TimeUnit.Nanosecond) is .None
+}
+
+test "parse_decimal128 scales, signs and bounds" {
+    // 12.34 with scale 2 -> 1234
+    assert parse_decimal128(b"12.34", 10u8, 2i8) is .Some((1234u64, 0u64))
+    // -0.05 -> -5 two's complement
+    assert parse_decimal128(b"-0.05", 10u8, 2i8) is .Some((18446744073709551611u64, 18446744073709551615u64))
+    // 0 -> 0
+    assert parse_decimal128(b"0", 10u8, 2i8) is .Some((0u64, 0u64))
+    // 5 with scale 2 -> 500
+    assert parse_decimal128(b"5", 10u8, 2i8) is .Some((500u64, 0u64))
+    // missing fraction digits: .5 with scale 2 -> 50
+    assert parse_decimal128(b".5", 10u8, 2i8) is .Some((50u64, 0u64))
+    // too many fraction digits
+    assert parse_decimal128(b"1.234", 10u8, 2i8) is .None
+    // precision 10 allows |scaled| < 10^10: 99999999.99 -> 9999999999 fits; 100000000.00 -> 10^10 exceeds
+    assert parse_decimal128(b"99999999.99", 10u8, 2i8) is .Some((9999999999u64, 0u64))
+    assert parse_decimal128(b"100000000.00", 10u8, 2i8) is .None
+    // 38-digit max value fits
+    let max38: [u8] = b"99999999999999999999999999999999999998"
+    assert parse_decimal128(max38, 38u8, 0i8) is .Some((687399551400673278u64, 5421010862427522170u64))
+    assert parse_decimal128(b"99999999999999999999999999999999999999", 38u8, 0i8) is .Some((687399551400673279u64, 5421010862427522170u64))
+    // 39 digits (10^38) exceeds precision 38
+    assert parse_decimal128(b"100000000000000000000000000000000000000", 38u8, 0i8) is .None
+    // malformed
+    assert parse_decimal128(b"", 10u8, 2i8) is .None
+    assert parse_decimal128(b"-", 10u8, 2i8) is .None
+    assert parse_decimal128(b"1.2.3", 10u8, 2i8) is .None
+    assert parse_decimal128(b"abc", 10u8, 2i8) is .None
+    assert parse_decimal128(b"1,000", 10u8, 2i8) is .None
+    // 128-bit arithmetic beyond u64 (scale 0, 25 digits)
+    assert parse_decimal128(b"1234567890123456789012345", 38u8, 0i8) is .Some((1096246371337559929u64, 66926u64))
+}
+
+test "cmp_bytes orders lexicographically" {
+    assert cmp_bytes(b"a", b"b") < 0i64
+    assert cmp_bytes(b"a", b"a") == 0i64
+    assert cmp_bytes(b"ab", b"a") > 0i64
+    assert cmp_bytes(b"", b"a") < 0i64
+    assert cmp_bytes(b"alpha", b"alph") > 0i64
+}
+
+test "DictTable.find and raw_values" {
+    let t: DictTable = DictTable.empty()
+    t.offsets.clear()
+    t.offsets.push(0u32)
+    t.data.push_bytes(b"alpha")
+    t.offsets.push(5u32)
+    t.data.push_bytes(b"beta")
+    t.offsets.push(9u32)
+    assert t.find(b"alpha") is .Some(0u64)
+    assert t.find(b"beta") is .Some(1u64)
+    assert t.find(b"gamma") is .None
+    assert t.find(b"") is .None
+    let (ob, db, nvals): (Vec<u8>, Vec<u8>, u64) = t.raw_values()
+    assert nvals == 2u64
+    assert db.view_of() == b"alphabeta"
+    assert ob.len() == 12u64
+    assert std.bytes.load_u32_le(ob.view_of(), 0u64) == 0u32
+    assert std.bytes.load_u32_le(ob.view_of(), 4u64) == 5u32
+    assert std.bytes.load_u32_le(ob.view_of(), 8u64) == 9u32
+}
