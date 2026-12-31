@@ -30,16 +30,17 @@ Download from [Releases](https://github.com/yvenotsaint/bloody_feather/releases)
 executable, and run it:
 
 ```sh
-# Linux x86-64 (glibc 2.27+, 400 KiB)
+# Linux x86-64 (glibc 2.27+, 400 KiB; -o3 speed build 639 KiB)
 chmod +x bloody_feather-linux-x86_64
 ./bloody_feather-linux-x86_64 --version
 
-# macOS arm64 (393 KiB)
+# macOS arm64 (393 KiB; -o3 speed build 602 KiB)
 chmod +x bloody_feather-macos-arm64
 ./bloody_feather-macos-arm64 --version
 ```
 
-SHA-256 checksums are in the matching `.sha256` files.
+Each release also ships `*-o3` builds (`--opt 3`) for maximum throughput, plus `SHA256SUMS`
+and per-asset `.sha256` files.
 
 ### Build from source
 
