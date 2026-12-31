@@ -23,21 +23,27 @@ Python, no JVM.
 
 ## Install
 
-### Prebuilt binary
+### Prebuilt binaries
 
-Download the latest `bloody_feather-macos-arm64` from
-[Releases](https://github.com/yvenotsaint/bloody_feather/releases), mark it executable, and run it:
+Download from [Releases](https://github.com/yvenotsaint/bloody_feather/releases), mark it
+executable, and run it:
 
 ```sh
+# Linux x86-64 (glibc 2.27+, 389 KiB)
+chmod +x bloody_feather-linux-x86_64
+./bloody_feather-linux-x86_64 --version
+
+# macOS arm64 (377 KiB)
 chmod +x bloody_feather-macos-arm64
 ./bloody_feather-macos-arm64 --version
 ```
 
+SHA-256 checksums are in the matching `.sha256` files.
+
 ### Build from source
 
 Requires [Blood](https://github.com/anomalyco/blood) 0.0.28+ and Clang 16+
-(macOS 15+ arm64, Linux x86-64/arm64 — the source builds on all three; only the macOS arm64
-binary is attached to releases because it is built on macOS).
+(macOS 15+ arm64, Linux x86-64/arm64 — the source builds on all three).
 
 ```sh
 curl -fsSL https://blood-lang.org/install.sh | sh
@@ -129,7 +135,26 @@ column.
 
 ## Performance
 
-Apple arm64 (10 logical CPUs), warm page cache, release build (`--opt 3 --lto full --strip-blame`).
+Release build `-Oz --lto full --strip-blame`, warm page cache.
+
+**Linux x86-64** (AMD Ryzen 9 7950X, 32 threads):
+
+| Workload | Threads | Time | Throughput |
+|---|---|---|---|
+| 80.6 MB synthetic, 1M rows × 10 mixed cols | 1 | 186 ms | 434 MB/s |
+| 80.6 MB synthetic | 16 | 99 ms | 814 MB/s |
+| MOEX orderlog CRU6 447 MB, 6.36M rows × 10 cols | 1 | 1.87 s | 239 MB/s |
+| MOEX orderlog CRU6 447 MB | 32 | 1.00 s | **446 MB/s** |
+
+| Metric | Value |
+|---|---|
+| Binary | **389 KiB** |
+| Startup (`--version`) | **0.34 ms** |
+| 557 B CSV end-to-end | **0.48 ms** |
+| `--compress zstd` on 447 MB orderlog | 440 MB → **56.4 MB** (7.9×) |
+| RSS, 447 MB orderlog | 437 MB serial / 652 MB at 16 threads |
+
+**macOS arm64** (Apple arm64, 10 logical CPUs):
 
 | Workload | Threads | Time | Throughput |
 |---|---|---|---|
@@ -141,8 +166,8 @@ Apple arm64 (10 logical CPUs), warm page cache, release build (`--opt 3 --lto fu
 
 | Metric | Value |
 |---|---|
-| Release binary (`-Oz --lto full --strip-blame`) | **377 KiB** |
-| Release binary (`-O3 --lto full --strip-blame`) | 586 KiB |
+| Binary (`-Oz --lto full --strip-blame`) | **377 KiB** |
+| Binary (`-O3 --lto full --strip-blame`) | 586 KiB |
 | Startup (`--version`) | 3.6 ms |
 | 557 B CSV end-to-end | 3.9 ms |
 | 1 MiB CSV end-to-end | 6.7 ms |
